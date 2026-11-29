@@ -1,5 +1,7 @@
 # Filesystem-HFSPlus
 
+> **Provider format boundary.** The repository owns HFS Plus and HFSX (including native catalog comparison and journalling modes). HFSX is not a separate provider; classic HFS is. Existing native probe recognises H+ version 4 and HX version 5 and the hosted formatter accepts both; current writable catalog limitations below still apply.
+
 ## 1. Purpose and format scope
 
 Apple HFS Plus, distinct from classic HFS. This repository owns the format-specific implementation of `HFSPLUS.so` for InfiltratorOS.
