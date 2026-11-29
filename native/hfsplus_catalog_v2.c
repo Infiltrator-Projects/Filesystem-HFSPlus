@@ -27,6 +27,7 @@ static int read_bytes(const IfsFsHostRuntimeV2 *h,uint64_t offset,
 }
 static void parse_fork(const uint8_t *p,HfsPlusForkV2 *f)
 {
+    memset(f,0,sizeof(*f));
     f->length=rd64(p);
     f->total_blocks=rd32(p+12);
     for(uint32_t i=0;i<8u;++i) {
@@ -34,7 +35,7 @@ static void parse_fork(const uint8_t *p,HfsPlusForkV2 *f)
         f->extents[i].count=rd32(p+20+8*i);
     }
 }
-static int fork_read_raw(const HfsPlusCatalogV2 *v,
+static int fork_read_inline(const HfsPlusCatalogV2 *v,
                          const HfsPlusForkV2 *f,uint64_t off,void *out,uint32_t n)
 {
     uint8_t *dst=out;
@@ -65,31 +66,101 @@ static int fork_read_raw(const HfsPlusCatalogV2 *v,
     }
     return IFS_FS_UNSUPPORTED; /* requires extents-overflow B-tree */
 }
-static int validate_extent_allocation(const HfsPlusCatalogV2 *v,
-                                      const HfsPlusForkV2 *fork)
+/* HFS+ overflow records carry an exact logical allocation-block key.
+ * Bootstrap the extent file from its volume-header descriptors; each
+ * continuation supplies eight additional native 32-bit extents. */
+static int overflow_record(const HfsPlusCatalogV2 *v,uint32_t owner,uint8_t kind,uint32_t logical,HfsPlusExtentV2 out[8])
 {
-    if(!v->bitmap || !v->bitmap_bytes)return IFS_FS_INVALID;
-    uint64_t span=0;
-    uint32_t accounted=0;
-    for(uint32_t i=0;i<8u;++i) {
-        HfsPlusExtentV2 e=fork->extents[i];
-        if(e.start>v->blocks || e.count>v->blocks-e.start ||
-           (e.count==0u && e.start!=0u))
-            return IFS_FS_CORRUPT;
-        if(e.count>UINT32_MAX-accounted)return IFS_FS_CORRUPT;
-        accounted+=e.count;
-        span+=(uint64_t)e.count*v->block_bytes;
-        for(uint32_t j=0;j<e.count;++j) {
-            uint32_t block=e.start+j;
-            if(block/8u>=v->bitmap_bytes ||
-               !(v->bitmap[block>>3u]&(uint8_t)(0x80u>>(block&7u))))
-                return IFS_FS_CORRUPT;
+    if(!owner||owner==3u||v->overflow.length<512u)return IFS_FS_CORRUPT;
+    uint8_t head[64];int rc=fork_read_inline(v,&v->overflow,0,head,sizeof(head));if(rc)return rc;
+    uint32_t bytes=rd16(head+32),nodes=rd32(head+36),cur=rd32(head+24);
+    if(head[8]!=1u||bytes<512u||bytes>HFSPLUS_MAX_NODE_BYTES||(bytes&(bytes-1u))||
+       !nodes||(uint64_t)bytes*nodes>v->overflow.length||!cur||cur>=nodes)return IFS_FS_CORRUPT;
+    uint8_t *node=v->host->allocate(v->host->context,bytes);if(!node)return IFS_FS_NO_MEMORY;
+    uint32_t prev=0;unsigned found=0;
+    for(uint32_t visit=0;cur&&visit<nodes;++visit){
+        rc=fork_read_inline(v,&v->overflow,(uint64_t)cur*bytes,node,bytes);if(rc)goto done;
+        uint32_t count=rd16(node+10);
+        if(node[8]!=0xffu||rd32(node+4)!=prev||!count||2u*(count+1u)>bytes-14u){rc=IFS_FS_CORRUPT;goto done;}
+        for(uint32_t i=0;i<count;++i){
+            uint32_t a=rd16(node+bytes-2u*(i+1u)),b=rd16(node+bytes-2u*(i+2u));
+            if(a<14u||b<a||b>bytes-2u*(count+1u)||b-a!=76u||rd16(node+a)!=10u){rc=IFS_FS_CORRUPT;goto done;}
+            const uint8_t *k=node+a;
+            if(rd32(k+4)==owner&&k[2]==kind&&rd32(k+8)==logical){
+                if(found++){rc=IFS_FS_CORRUPT;goto done;}
+                for(unsigned j=0;j<8;++j)out[j]=(HfsPlusExtentV2){rd32(k+12+8*j),rd32(k+16+8*j)};
+            }
         }
+        uint32_t next=rd32(node);if(next>=nodes||next==cur){rc=IFS_FS_CORRUPT;goto done;}
+        prev=cur;cur=next;
     }
-    if(fork->total_blocks<accounted)return IFS_FS_CORRUPT;
-    if(fork->length>span || fork->total_blocks>accounted)
-        return IFS_FS_UNSUPPORTED;
-    return IFS_FS_OK;
+    rc=!cur&&found==1?IFS_FS_OK:IFS_FS_CORRUPT;
+done:v->host->release(v->host->context,node);return rc;
+}
+/* Collect and validate the complete fork before exposing any data or map.
+ * Grow by the number of extents, not by the file's physical block count.
+ * The extents-overflow file itself must be bootstrappable from the VH. */
+static int collect_fork(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *f,HfsPlusExtentV2 **out,uint32_t *count,int allocated)
+{
+    *out=NULL;*count=0;
+    if(f->total_blocks>v->blocks||f->length>(uint64_t)f->total_blocks*v->block_bytes)return IFS_FS_CORRUPT;
+    HfsPlusExtentV2 part[8];memcpy(part,f->extents,sizeof part);
+    HfsPlusExtentV2 *all=NULL;uint32_t n=0,cap=0,total=0;int rc=IFS_FS_OK;
+    for(;;){
+        int ended=0;uint32_t before=total;
+        for(unsigned i=0;i<8;++i){
+            HfsPlusExtentV2 e=part[i];
+            if(!e.count){if(e.start){rc=IFS_FS_CORRUPT;goto done;}ended=1;continue;}
+            if(ended||e.start>=v->blocks||e.count>v->blocks-e.start||e.count>f->total_blocks-total){rc=IFS_FS_CORRUPT;goto done;}
+            for(uint32_t j=0;j<n;++j)if(e.start<all[j].start+all[j].count&&all[j].start<e.start+e.count){rc=IFS_FS_CORRUPT;goto done;}
+            if(allocated){
+                if(!v->bitmap){rc=IFS_FS_INVALID;goto done;}
+                for(uint32_t b=e.start;b<e.start+e.count;++b)
+                    if(b/8u>=v->bitmap_bytes||!(v->bitmap[b/8u]&(uint8_t)(0x80u>>(b&7u)))){rc=IFS_FS_CORRUPT;goto done;}
+            }
+            if(n&&all[n-1].start+all[n-1].count==e.start)all[n-1].count+=e.count;
+            else{
+                if(n==cap){
+                    uint32_t next=cap?cap*2u:8u;
+                    if(next<cap||next>UINT32_MAX/sizeof(*all)){rc=IFS_FS_NO_MEMORY;goto done;}
+                    HfsPlusExtentV2 *p=v->host->allocate(v->host->context,(size_t)next*sizeof(*p));
+                    if(!p){rc=IFS_FS_NO_MEMORY;goto done;}
+                    if(all){memcpy(p,all,(size_t)n*sizeof(*p));v->host->release(v->host->context,all);}
+                    all=p;cap=next;
+                }
+                all[n++]=e;
+            }
+            total+=e.count;
+        }
+        if(total==f->total_blocks)break;
+        if(ended||before==total){rc=IFS_FS_CORRUPT;goto done;}
+        rc=overflow_record(v,f->owner,f->kind,total,part);if(rc)goto done;
+    }
+    *out=all;*count=n;all=NULL;
+done:if(all)v->host->release(v->host->context,all);return rc;
+}
+static int fork_read_raw(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *f,uint64_t off,void *out,uint32_t bytes)
+{
+    if(!v||!f||(!out&&bytes)||off>f->length||bytes>f->length-off)return IFS_FS_INVALID;
+    if(!bytes)return IFS_FS_OK;
+    HfsPlusExtentV2 *all=NULL;uint32_t n=0;int rc=collect_fork(v,f,&all,&n,0);if(rc)return rc;
+    uint64_t logical=0;uint8_t *dst=out;uint32_t remain=bytes;
+    for(uint32_t i=0;i<n&&remain;++i){
+        uint64_t span=(uint64_t)all[i].count*v->block_bytes;
+        if(off>=logical&&off-logical<span){
+            uint64_t take=span-(off-logical);if(take>remain)take=remain;
+            rc=read_bytes(v->host,(uint64_t)all[i].start*v->block_bytes+off-logical,dst,(uint32_t)take);if(rc)break;
+            off+=take;dst+=take;remain-=(uint32_t)take;
+        }
+        logical+=span;
+    }
+    if(!rc&&remain)rc=IFS_FS_CORRUPT;
+    if(all)v->host->release(v->host->context,all);return rc;
+}
+static int validate_extent_allocation(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *fork)
+{
+    HfsPlusExtentV2 *all=NULL;uint32_t n=0;int rc=collect_fork(v,fork,&all,&n,1);
+    if(all)v->host->release(v->host->context,all);return rc;
 }
 void hfsplus_catalog_close_v2(HfsPlusCatalogV2 *v)
 {
@@ -125,8 +196,9 @@ int hfsplus_catalog_open_v2(const IfsFsHostRuntimeV2 *host,HfsPlusCatalogV2 *v)
     if(attrib&(1u<<11))return IFS_FS_CORRUPT; /* incomplete native mutation */
     if((attrib&(1u<<13)) && !(attrib&(1u<<8)))
         return IFS_FS_UNSUPPORTED;
-    parse_fork(vh+112,&v->bitmap_fork);
-    parse_fork(vh+272,&v->catalog);
+    parse_fork(vh+112,&v->bitmap_fork);v->bitmap_fork.owner=6;
+    parse_fork(vh+192,&v->overflow);v->overflow.owner=3;
+    parse_fork(vh+272,&v->catalog);v->catalog.owner=4;
     if(!v->bitmap_fork.length || !v->catalog.length)
         return IFS_FS_UNSUPPORTED;
     v->bitmap_bytes=v->blocks/8u+(v->blocks%8u!=0u);
@@ -213,7 +285,7 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
            (rd32(data+48u)==0x686c6e6bu &&
             rd32(data+52u)==0x6866732bu))
             return IFS_FS_UNSUPPORTED;
-        parse_fork(data+88,&e->fork);
+        parse_fork(data+88,&e->fork);e->fork.owner=e->id;
     } else if(type==3u || type==4u) {
         e->type=0u; /* catalog thread, never returned as child */
     } else return IFS_FS_CORRUPT;
@@ -371,7 +443,7 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
                     rc=validate_extent_allocation(v,&record.fork);
                     if(rc!=IFS_FS_OK)goto done;
                     HfsPlusForkV2 resource;
-                    parse_fork(node+begin+2u+rd16(node+begin)+168u,&resource);
+                    parse_fork(node+begin+2u+rd16(node+begin)+168u,&resource);resource.owner=record.id;resource.kind=255u;
                     rc=validate_extent_allocation(v,&resource);
                     if(rc!=IFS_FS_OK)goto done;
                 }
@@ -427,6 +499,7 @@ static int validate_allocation_snapshot(HfsPlusCatalogV2 *v)
     for(unsigned offset=112u;offset<=432u;offset+=80u) {
         HfsPlusForkV2 fork;
         parse_fork(header+offset,&fork);
+        static const uint32_t owners[]={6,3,4,8,7};fork.owner=owners[(offset-112u)/80u];
         rc=validate_extent_allocation(v,&fork);
         if(rc!=IFS_FS_OK)return rc;
     }
@@ -612,41 +685,19 @@ int hfsplus_catalog_map_v2(const HfsPlusCatalogV2 *v,const char *path,
     if(file.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
     rc=validate_extent_allocation(v,&file.fork);
     if(rc!=IFS_FS_OK)return rc;
-    IfsFsExtentV2 complete[8]={{0}};
-    uint32_t total=0u;
-    uint64_t logical=0u;
-    for(unsigned i=0u;i<8u;++i) {
-        const HfsPlusExtentV2 *e=&file.fork.extents[i];
-        if(!e->count)continue;
-        for(unsigned j=0u;j<i;++j) {
-            const HfsPlusExtentV2 *other=&file.fork.extents[j];
-            if(other->count && e->start<other->start+other->count &&
-               other->start<e->start+e->count)
-                return IFS_FS_CORRUPT;
-        }
-        uint64_t physical=(uint64_t)e->start*v->block_bytes;
-        uint64_t allocated=(uint64_t)e->count*v->block_bytes;
-        if(physical>v->host->volume_bytes ||
-           allocated>v->host->volume_bytes-physical)
-            return IFS_FS_CORRUPT;
-        if(logical==file.fork.length)continue;
-        uint64_t length=file.fork.length-logical;
-        if(length>allocated)length=allocated;
-        if(total && complete[total-1u].physical_offset+
-            complete[total-1u].length==physical)
-            complete[total-1u].length+=length;
-        else
-            complete[total++]=(IfsFsExtentV2){
-                .logical_offset=logical,.physical_offset=physical,.length=length};
+    HfsPlusExtentV2 *all=NULL;uint32_t n=0;
+    rc=collect_fork(v,&file.fork,&all,&n,1);if(rc)return rc;
+    uint64_t logical=0,index=0;
+    for(uint32_t i=0;i<n&&logical<file.fork.length;++i){
+        uint64_t length=(uint64_t)all[i].count*v->block_bytes;
+        if(length>file.fork.length-logical)length=file.fork.length-logical;
+        if(index++>=first&&*count<capacity)out[(*count)++]=(IfsFsExtentV2){
+            .logical_offset=logical,.physical_offset=(uint64_t)all[i].start*v->block_bytes,.length=length};
         logical+=length;
     }
-    if(logical!=file.fork.length)return IFS_FS_CORRUPT;
-    if(first>=total)return IFS_FS_END;
-    uint32_t take=total-(uint32_t)first;
-    if(take>capacity)take=capacity;
-    memcpy(out,complete+(uint32_t)first,take*sizeof(*out));
-    *count=take;
-    return IFS_FS_OK;
+    if(all)v->host->release(v->host->context,all);
+    if(logical!=file.fork.length){*count=0;return IFS_FS_CORRUPT;}
+    return *count?IFS_FS_OK:IFS_FS_END;
 }
 
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD

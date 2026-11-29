@@ -11,7 +11,8 @@ typedef struct {
 } HfsPlusExtentV2;
 typedef struct {
     uint64_t length;
-    uint32_t total_blocks;
+    uint32_t total_blocks,owner;
+    uint8_t kind;
     HfsPlusExtentV2 extents[8];
 } HfsPlusForkV2;
 typedef struct {
@@ -19,7 +20,7 @@ typedef struct {
     uint32_t block_bytes, blocks, node_bytes, node_count, leaf_head;
     uint32_t variant;
     uint8_t case_sensitive;
-    HfsPlusForkV2 catalog, bitmap_fork;
+    HfsPlusForkV2 catalog, bitmap_fork,overflow;
     uint8_t *bitmap;
     uint32_t bitmap_bytes;
     unsigned mutation_fault,allocation_verified;
