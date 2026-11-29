@@ -137,7 +137,8 @@ static int collect_fork(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *f,HfsPlus
         rc=overflow_record(v,f->owner,f->kind,total,part);if(rc)goto done;
     }
     *out=all;*count=n;all=NULL;
-done:if(all)v->host->release(v->host->context,all);return rc;
+done:if(all)v->host->release(v->host->context,all);
+    return rc;
 }
 static int fork_read_raw(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *f,uint64_t off,void *out,uint32_t bytes)
 {
@@ -155,12 +156,14 @@ static int fork_read_raw(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *f,uint64
         logical+=span;
     }
     if(!rc&&remain)rc=IFS_FS_CORRUPT;
-    if(all)v->host->release(v->host->context,all);return rc;
+    if(all)v->host->release(v->host->context,all);
+    return rc;
 }
 static int validate_extent_allocation(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *fork)
 {
     HfsPlusExtentV2 *all=NULL;uint32_t n=0;int rc=collect_fork(v,fork,&all,&n,1);
-    if(all)v->host->release(v->host->context,all);return rc;
+    if(all)v->host->release(v->host->context,all);
+    return rc;
 }
 void hfsplus_catalog_close_v2(HfsPlusCatalogV2 *v)
 {
