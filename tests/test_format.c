@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 #include <sys/random.h>
+#include <sys/wait.h>
 typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes,discards,fail_discard;
     uint64_t discard_at,discard_bytes,journal_at,journal_length;
     unsigned journal_published,fail_home,fail_retire;uint64_t base;} Media;
@@ -962,6 +963,61 @@ int main(int argc,char **argv)
         CHECK(core->mount(&rh,&mount,&info)==IFS_FS_OK&&info.total_bytes==rm.bytes/2);
         CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
         CHECK(core->unmount(mount)==IFS_FS_OK);close(rm.fd);
+    }
+    /* Independent process exit abandons real on-media open-unlinked files,
+     * without calling the provider's close or unmount hooks. A read-only
+     * mount must not reclaim them, and a writable mount must reclaim both
+     * data and resource forks and fork-valued extended attributes. */
+    for(unsigned journalled=0;journalled<2;++journalled){
+        char orphan_path[]="/tmp/hfsplus-orphan-XXXXXX";
+        Media om={.sector=m.sector,.bytes=m.bytes};
+        om.fd=mkstemp(orphan_path);CHECK(om.fd>=0);unlink(orphan_path);
+        CHECK(ftruncate(om.fd,(off_t)om.bytes)==0);
+        IfsFsHostRuntimeV2 oh=h;oh.context=&om;
+        oh.capabilities&=~IFS_FS_HOST_DISCARD;oh.discard=NULL;
+        IfsHfsPlusFormatOptionsV2 oo={.structure_bytes=sizeof(oo),
+            .flags=journalled?IFS_HFSPLUS_FORMAT_JOURNALLED:0,
+            .journal_bytes=journalled?8u*1024u*1024u:0};
+        oh.options_format_id="hfsplus";oh.options_data=&oo;oh.options_bytes=sizeof(oo);
+        CHECK(vol->format(&oh,variant,"OrphanRecovery",0)==IFS_FS_OK);
+        pid_t child=fork();CHECK(child>=0);
+        if(!child){
+            void *v=NULL,*a=NULL,*b=NULL;
+            IfsFsVolumeInfoV2 ci={.structure_bytes=sizeof(ci)};
+            uint32_t written=0;
+            if(core->mount(&oh,&v,&ci)!=IFS_FS_OK||
+               handles->open(v,"/abandoned",IFS_FS_OPEN_CREATE|IFS_FS_OPEN_READ|IFS_FS_OPEN_WRITE,&a)!=IFS_FS_OK||
+               handles->pwrite(v,a,0,payload,sizeof(payload),&written)!=IFS_FS_OK||
+               written!=sizeof(payload)||
+               streams->write(v,"/abandoned",resource,0,payload,sizeof(payload),&written)!=IFS_FS_OK||
+               meta->set_xattr(v,"/abandoned","user.recovery",bigattr,sizeof(bigattr),0)!=IFS_FS_OK||
+               meta->hardlink(v,"/abandoned","/last-link")!=IFS_FS_OK||
+               core->remove(v,"/abandoned")!=IFS_FS_OK||
+               core->remove(v,"/last-link")!=IFS_FS_OK||
+               handles->open(v,"/abandoned-two",IFS_FS_OPEN_CREATE|IFS_FS_OPEN_WRITE,&b)!=IFS_FS_OK||
+               handles->pwrite(v,b,0,payload,sizeof(payload),&written)!=IFS_FS_OK||
+               core->remove(v,"/abandoned-two")!=IFS_FS_OK||
+               handles->sync(v,a,0)!=IFS_FS_OK||handles->sync(v,b,0)!=IFS_FS_OK)_exit(1);
+            _exit(0);
+        }
+        int status=0;CHECK(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+        IfsFsHostRuntimeV2 orh=oh;orh.capabilities=IFS_FS_HOST_READ_ONLY;orh.write_at=NULL;orh.flush=NULL;
+        unsigned before=om.writes;
+        CHECK(core->mount(&orh,&mount,&info)==IFS_FS_OK);
+        uint64_t retained=info.free_bytes;
+        CHECK(core->stat(mount,"/abandoned",&entry)==IFS_FS_NOT_FOUND);
+        CHECK(core->stat(mount,"/last-link",&entry)==IFS_FS_NOT_FOUND);
+        CHECK(core->stat(mount,"/abandoned-two",&entry)==IFS_FS_NOT_FOUND);
+        CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+        CHECK(core->unmount(mount)==IFS_FS_OK&&om.writes==before);
+        CHECK(core->mount(&oh,&mount,&info)==IFS_FS_OK);
+        CHECK(info.free_bytes>retained&&info.free_bytes-retained>=3u*sizeof(payload)+sizeof(bigattr));
+        CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+        uint64_t reclaimed=info.free_bytes;
+        CHECK(core->unmount(mount)==IFS_FS_OK);
+        before=om.writes;
+        CHECK(core->mount(&oh,&mount,&info)==IFS_FS_OK&&info.free_bytes==reclaimed&&om.writes==before);
+        CHECK(core->unmount(mount)==IFS_FS_OK);close(om.fd);
     }
     /* Exercise non-default native allocation geometry, including journal
      * files, writes across allocation boundaries, and HFSX case folding. */

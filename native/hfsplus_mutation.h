@@ -1575,16 +1575,29 @@ int hfsplus_catalog_reap_v2(HfsPlusCatalogV2 *v,uint32_t id)
     if(!v||!v->host)return IFS_FS_INVALID;
     const IfsFsHostRuntimeV2 *h=v->host;
     HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
-    memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);unsigned changed=0;
-    for(uint32_t i=0;!rc&&i<x->cat.n;){
-        HpRec *r=&x->cat.r[i];uint32_t rid=hp_id(r);
-        if((!id||id==rid)&&hp_is_temp(x,r)){
-            if(rd32(hp_value(r)+44)){rc=IFS_FS_CORRUPT;break;}
-            rc=hp_erase(x,rid);if(!rc){changed=1;i=0;}
-        }else ++i;
+    int rc=IFS_FS_OK;
+    /* Commit one orphan at a time: recovery is restartable, and never
+     * requires one transaction for the entire abandoned namespace. */
+    for(;;){
+        memset(x,0,sizeof(*x));rc=hp_load(x,v,0);uint32_t candidate=0;
+        if(!rc)rc=hp_check_namespace(x);
+        for(uint32_t i=0;!rc&&i<x->cat.n;++i){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+            HpRec *r=&x->cat.r[i];uint32_t rid=hp_id(r);
+            if((!id||id==rid)&&hp_is_temp(x,r)){
+                if(rd32(hp_value(r)+44)){rc=IFS_FS_CORRUPT;break;}
+                candidate=rid;break;
+            }
+        }
+        if(!rc&&candidate){
+            rc=hp_erase(x,candidate);
+            if(!rc)rc=hp_counts(x);
+            if(!rc)rc=hp_commit(x);
+        }
+        hp_dispose(x);
+        if(rc||id||!candidate)break;
     }
-    if(!rc&&changed){rc=hp_counts(x);if(!rc)rc=hp_commit(x);}
-    hp_dispose(x);h->release(h->context,x);return rc;
+    h->release(h->context,x);return rc;
 }
 int hfsplus_catalog_create_v2(HfsPlusCatalogV2 *v,const char *p,uint32_t type){return hp_operation(v,p,NULL,0,0,NULL,type);}
 int hfsplus_catalog_append_v2(HfsPlusCatalogV2 *v,const char *p,uint64_t at,const void *data,uint32_t n)
