@@ -1123,7 +1123,7 @@ static int hp_compressed_data(HpTxn *x,HpRec *r,uint64_t offset,const void *data
     if(rd32(value)!=0x10u)return IFS_FS_UNSUPPORTED;
     if(rd32(value+12)<16u||journal_u32(value+16,1)!=0x636d7066u)return IFS_FS_CORRUPT;
     uint32_t type=journal_u32(value+20,1);
-    if(type!=1u&&type!=3u&&type!=4u)return IFS_FS_UNSUPPORTED;
+    if(type!=1u&&type!=3u&&type!=4u&&(type<7u||type>12u))return IFS_FS_UNSUPPORTED;
     HfsPlusEntry e={.id=id,.type=IFS_FS_ENTRY_FILE,.compressed=1u};
     parse_fork(d+88,&e.fork);e.fork.owner=id;
     parse_fork(d+168,&e.resource);e.resource.owner=id;e.resource.kind=255u;
@@ -1132,7 +1132,7 @@ static int hp_compressed_data(HpTxn *x,HpRec *r,uint64_t offset,const void *data
     if(size>(uint64_t)x->blocks*x->unit)return IFS_FS_NO_SPACE;
     /* Old sectors remain readable from the original mount snapshot
      * even after their allocation bits are freed in the staged map. */
-    if(type==4u){
+    if(type==4u||type==8u||type==10u||type==12u){
         HpFork rf={0};
         rc=hp_getfork(x,id,255u,d+168,&rf);
         if(!rc)rc=hp_resize(x,&rf,0,x->blocks,0);

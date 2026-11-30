@@ -107,3 +107,58 @@ static int hp_zlib(const uint8_t *src,uint32_t n,uint8_t *out,uint32_t expected)
     for(uint32_t i=0;i<pos;++i){a=(a+out[i])%65521u;c=(c+a)%65521u;}
     return ((c<<16)|a)==rd32(src+n-4u)?IFS_FS_OK:IFS_FS_CORRUPT;
 }
+
+/* LZVN instruction format: decode literals and backwards matches with
+ * exact source/destination bounds. Unlike a streaming decoder, this
+ * routine accepts only a complete native chunk including its EOS token. */
+static int hp_lzvn(const uint8_t *src,uint32_t n,uint8_t *out,uint32_t expected)
+{
+    uint32_t in=0,pos=0,distance=0;
+    while(in<n){
+        uint32_t op=src[in++],literal=0,match=0;
+        if(op==6u)return n-in==7u&&pos==expected?IFS_FS_OK:IFS_FS_CORRUPT;
+        if(op==14u||op==22u)continue;
+        if(op>=240u){
+            match=op&15u;
+            if(!match){if(in==n)return IFS_FS_CORRUPT;match=16u+src[in++];}
+        }else if(op>=224u){
+            literal=op&15u;
+            if(!literal){if(in==n)return IFS_FS_CORRUPT;literal=16u+src[in++];}
+        }else if(op>=160u&&op<192u){
+            if(n-in<2u)return IFS_FS_CORRUPT;
+            uint32_t tail=(uint32_t)src[in]|((uint32_t)src[in+1u]<<8);in+=2;
+            literal=(op>>3)&3u;match=3u+((op&7u)<<2)+(tail&3u);distance=tail>>2;
+        }else{
+            if((op>=112u&&op<128u)||op>=208u)return IFS_FS_CORRUPT;
+            literal=op>>6;match=3u+((op>>3)&7u);
+            uint32_t kind=op&7u;
+            if(kind<6u){
+                if(in==n)return IFS_FS_CORRUPT;
+                distance=(kind<<8)|src[in++];
+            }else if(kind==7u){
+                if(n-in<2u)return IFS_FS_CORRUPT;
+                distance=(uint32_t)src[in]|((uint32_t)src[in+1u]<<8);in+=2;
+            }else if(op<64u)return IFS_FS_CORRUPT;
+        }
+        if(literal>n-in||literal>expected-pos)return IFS_FS_CORRUPT;
+        if(literal){memcpy(out+pos,src+in,literal);pos+=literal;in+=literal;}
+        if(match){
+            if(!distance||distance>pos||match>expected-pos)return IFS_FS_CORRUPT;
+            while(match--){out[pos]=out[pos-distance];++pos;}
+        }
+    }
+    return IFS_FS_CORRUPT;
+}
+static int hp_apple_chunk(uint32_t type,const uint8_t *src,uint32_t n,uint8_t *out,uint32_t expected)
+{
+    if(!n)return IFS_FS_CORRUPT;
+    unsigned marker=type==7u||type==8u?6u:type==9u||type==10u?0xccu:0xffu;
+    if(src[0]==marker){
+        if(n-1u!=expected)return IFS_FS_CORRUPT;
+        if(expected)memcpy(out,src+1,expected);
+        return IFS_FS_OK;
+    }
+    if(type==7u||type==8u)return hp_lzvn(src,n,out,expected);
+    if(type==9u||type==10u)return IFS_FS_CORRUPT;
+    return IFS_FS_UNSUPPORTED; /* non-stored LZFSE remains unimplemented */
+}
