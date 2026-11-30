@@ -718,10 +718,7 @@ static const IfsFsCoreOpsV2 core={
 #endif
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-/* Empty, non-journalled HFS+/HFSX volumes, following Apple TN1150.
- * Restrict initial geometry and label encoding rather than advertise
- * unqualified Unicode normalization, journalling or arbitrary block sizes.
- * Every on-disk write is through the Common V2 host lease. */
+/* Native HFS+/HFSX formatting through the Common V2 host lease. */
 enum { FORMAT_BLOCK=4096u, FORMAT_CAT_NODE=8192u, FORMAT_MIN_BLOCKS=8192u,
        FORMAT_MAX_BLOCKS=4194304u };
 static void store16(uint8_t *p,uint32_t x)
@@ -735,17 +732,17 @@ static int format_write(const IfsFsHostRuntimeV2 *h,uint64_t at,const void *p,ui
     if(h->cancelled && h->cancelled(h->context))return IFS_FS_BUSY;
     return ifs_fs_host_write_bytes_v2(h,at,p,n);
 }
-static void format_fork(uint8_t *p,uint32_t start,uint32_t blocks)
+static void format_fork(uint8_t *p,uint32_t start,uint32_t blocks,uint32_t unit)
 {
-    store64(p,(uint64_t)blocks*FORMAT_BLOCK);
-    store32(p+8,blocks*FORMAT_BLOCK);
+    store64(p,(uint64_t)blocks*unit);
+    uint64_t bytes=(uint64_t)blocks*unit;
+    store32(p+8,bytes>UINT32_MAX?unit:(uint32_t)bytes);
     store32(p+12,blocks);store32(p+16,start);store32(p+20,blocks);
 }
 /* B-tree header node: 106-byte header, 128-byte user record, and node map.
  * Catalog uses variable-length index keys. Extents use fixed-length keys. */
-static void format_tree(uint8_t *p,int catalog,uint32_t variant)
+static void format_tree(uint8_t *p,int catalog,uint32_t size,uint32_t total,int sensitive)
 {
-    const uint32_t size=catalog?FORMAT_CAT_NODE:FORMAT_BLOCK;
     memset(p,0,size);
     p[8]=1u;store16(p+10,3u);
     if(catalog) {
@@ -753,9 +750,9 @@ static void format_tree(uint8_t *p,int catalog,uint32_t variant)
         store32(p+24,1u);store32(p+28,1u);
     }
     store16(p+32,size);store16(p+34,catalog?516u:10u);
-    store32(p+36,catalog?2u:1u);
-    store32(p+46,catalog?2u*size:size);
-    p[51]=(uint8_t)(catalog?(variant==5u?0xbcu:0xcfu):0u);
+    store32(p+36,total);store32(p+40,total-(catalog?2u:1u));
+    store32(p+46,total*size);
+    p[51]=(uint8_t)(catalog?(sensitive?0xbcu:0xcfu):0u);
     store32(p+52,catalog?6u:2u);
     p[248]=catalog?0xc0u:0x80u;
     store16(p+size-2u,14u);
@@ -772,98 +769,103 @@ static uint32_t format_key(uint8_t *p,uint32_t parent,const uint8_t *name,uint32
 /* Append the native catalogue file and thread records. Journal files use
  * ordinary HFS+ data forks but are hidden and reserved by their native names. */
 static uint32_t format_journal_file(uint8_t *node,uint32_t at,uint32_t index,
-                                   const char *name,uint32_t id,uint32_t first,uint32_t blocks,uint32_t now)
+                                   const char *name,uint32_t id,uint32_t first,uint32_t blocks,uint32_t now,uint32_t unit,uint32_t node_bytes)
 {
     uint8_t encoded[64];uint32_t n=(uint32_t)strlen(name);
     for(uint32_t i=0;i<n;++i)store16(encoded+2u*i,(unsigned char)name[i]);
-    store16(node+FORMAT_CAT_NODE-2u*(index+1u),at);
+    store16(node+node_bytes-2u*(index+1u),at);
     uint8_t *d=node+at+format_key(node+at,2u,encoded,n);
     store16(d,2u);store16(d+2,2u);store32(d+8,id);
     store32(d+12,now);store32(d+16,now);store32(d+20,now);store32(d+24,now);
     store16(d+42,0100600u);store16(d+56,0x4000u);
-    format_fork(d+88,first,blocks);
+    format_fork(d+88,first,blocks,unit);
     return (uint32_t)(d-node)+248u;
 }
 static uint32_t format_journal_thread(uint8_t *node,uint32_t at,uint32_t index,
-                                     const char *name,uint32_t id)
+                                     const char *name,uint32_t id,uint32_t node_bytes)
 {
     uint32_t n=(uint32_t)strlen(name);
-    store16(node+FORMAT_CAT_NODE-2u*(index+1u),at);
+    store16(node+node_bytes-2u*(index+1u),at);
     uint8_t *d=node+at+format_key(node+at,id,NULL,0);
     store16(d,4u);store32(d+4,2u);store16(d+8,n);
     for(uint32_t i=0;i<n;++i)store16(d+10+2u*i,(unsigned char)name[i]);
     return (uint32_t)(d-node)+10u+2u*n;
 }
-static int format_journal(const IfsFsHostRuntimeV2 *h,uint32_t jib,uint32_t journal,uint32_t blocks)
+static int format_journal(const IfsFsHostRuntimeV2 *h,uint32_t jib,uint32_t journal,uint32_t blocks,uint32_t unit)
 {
-    uint8_t block[FORMAT_BLOCK]={0};
-    const uint64_t start=(uint64_t)journal*FORMAT_BLOCK,size=(uint64_t)blocks*FORMAT_BLOCK;
+    uint8_t block[65536]={0};
+    const uint64_t start=(uint64_t)journal*unit,size=(uint64_t)blocks*unit;
     store32(block,1u);store64(block+36,start);store64(block+44,size);
-    int rc=format_write(h,(uint64_t)jib*FORMAT_BLOCK,block,sizeof(block));if(rc)return rc;
-    memset(block,0,sizeof(block));
+    int rc=format_write(h,(uint64_t)jib*unit,block,unit);if(rc)return rc;
+    memset(block,0,unit);
     store32(block,0x4a4e4c78u);store32(block+4,0x12345678u);
     store64(block+8,h->logical_sector_bytes);store64(block+16,h->logical_sector_bytes);
-    store64(block+24,size);store32(block+32,FORMAT_BLOCK);
+    store64(block+24,size);store32(block+32,h->logical_sector_bytes>4096u?h->logical_sector_bytes:4096u);
     store32(block+40,h->logical_sector_bytes);
     uint32_t checksum=0;for(unsigned i=0;i<44;++i)checksum=(checksum<<8)^(checksum+block[i]);
     store32(block+36,~checksum);
-    rc=format_write(h,start,block,sizeof(block));if(rc)return rc;
-    memset(block,0,sizeof(block));
+    rc=format_write(h,start,block,unit);if(rc)return rc;
+    memset(block,0,unit);
     for(uint32_t i=1;i<blocks;++i){
-        rc=format_write(h,start+(uint64_t)i*FORMAT_BLOCK,block,sizeof(block));if(rc)return rc;
+        rc=format_write(h,start+(uint64_t)i*unit,block,unit);if(rc)return rc;
     }
     return IFS_FS_OK;
 }
 static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,
-                       const uint8_t *label,uint32_t n,uint32_t journal_blocks)
+                       const uint8_t *label,uint32_t n,uint32_t journal_blocks,uint32_t unit,int sensitive)
 {
-    const uint32_t blocks=(uint32_t)(h->volume_bytes/FORMAT_BLOCK);
-    const uint32_t bitmap_blocks=(blocks+FORMAT_BLOCK*8u-1u)/(FORMAT_BLOCK*8u);
-    const uint32_t extents=1u+bitmap_blocks,catalog=extents+1u;
-    const uint32_t jib=catalog+4u,journal=jib+1u;
-    const uint32_t next=journal_blocks?journal+journal_blocks:jib;
-    if(next>=blocks-1u)return IFS_FS_NO_SPACE;
-    const uint32_t used=next+1u;
+    const uint32_t blocks=(uint32_t)(h->volume_bytes/unit);
+    const uint32_t lead=(1536u+unit-1u)/unit,tail=(1024u+unit-1u)/unit;
+    const uint32_t bitmap_blocks=(uint32_t)(((uint64_t)blocks+unit*8u-1u)/(unit*8u));
+    const uint32_t enode=unit>32768u?32768u:unit>4096u?unit:4096u;
+    const uint32_t cnode=unit>32768u?32768u:unit>8192u?unit:8192u;
+    const uint32_t eblocks=(enode+unit-1u)/unit,cblocks=(2u*cnode+unit-1u)/unit;
+    const uint32_t extents=lead+bitmap_blocks,catalog=extents+eblocks;
+    const uint32_t jib=catalog+cblocks,journal=jib+1u;
+    const uint64_t end=journal_blocks?(uint64_t)journal+journal_blocks:jib;
+    if(end>=blocks-tail)return IFS_FS_NO_SPACE;
+    const uint32_t next=(uint32_t)end,used=next+tail;
     uint32_t now=2082844800u;
     if(h->realtime_ns) {
         uint64_t t=h->realtime_ns(h->context)/1000000000ull;
         if(t<=UINT32_MAX-2082844800u)now+=(uint32_t)t;
     }
-    uint8_t block[FORMAT_CAT_NODE]={0},vh[512]={0};
+    uint8_t block[65536]={0},vh[512]={0};
     /* HFS+ stores its 64-bit volume identity in Finder info. Acquire
      * entropy before invalidating either old header or writing metadata. */
     int rc=ifs_fs_host_random_bytes_v2(h,vh+104,8u);
     if(rc!=IFS_FS_OK)return rc;
     /* Invalidate both volume headers and any boot blocks before touching
      * metadata; write the alternate then primary header only after flush. */
-    rc=format_write(h,0u,block,FORMAT_BLOCK);
+    rc=format_write(h,0u,block,lead*unit);
     if(rc!=IFS_FS_OK)return rc;
-    rc=format_write(h,h->volume_bytes-FORMAT_BLOCK,block,FORMAT_BLOCK);
+    rc=format_write(h,h->volume_bytes-(uint64_t)tail*unit,block,tail*unit);
     if(rc!=IFS_FS_OK)return rc;
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
     for(uint32_t i=0u;i<bitmap_blocks;++i) {
         memset(block,0,sizeof(block));
-        for(uint32_t bit=0u;bit<FORMAT_BLOCK*8u;++bit) {
-            uint32_t index=i*FORMAT_BLOCK*8u+bit;
-            if(index<next || index>=blocks-1u)
+        for(uint32_t bit=0u;bit<unit*8u;++bit) {
+            uint64_t index=(uint64_t)i*unit*8u+bit;
+            if(index<next || index>=blocks-tail)
                 block[bit/8u]|=(uint8_t)(0x80u>>(bit%8u));
         }
-        rc=format_write(h,(uint64_t)(i+1u)*FORMAT_BLOCK,block,FORMAT_BLOCK);
+        rc=format_write(h,(uint64_t)(i+lead)*unit,block,unit);
         if(rc!=IFS_FS_OK)return rc;
     }
-    format_tree(block,0,variant);
-    rc=format_write(h,(uint64_t)extents*FORMAT_BLOCK,block,FORMAT_BLOCK);
+    memset(block,0,sizeof(block));
+    format_tree(block,0,enode,eblocks*unit/enode,0);
+    rc=format_write(h,(uint64_t)extents*unit,block,eblocks*unit);
     if(rc!=IFS_FS_OK)return rc;
-    format_tree(block,1,variant);
+    format_tree(block,1,cnode,cblocks*unit/cnode,sensitive);
     if(journal_blocks)store32(block+20,6u);
-    rc=format_write(h,(uint64_t)catalog*FORMAT_BLOCK,block,sizeof(block));
+    rc=format_write(h,(uint64_t)catalog*unit,block,cnode);
     if(rc!=IFS_FS_OK)return rc;
     /* Leaf: root folder (parent CNID 1, volume name) followed by its
      * folder thread (CNID 2, empty key name). Both records are mandatory. */
     memset(block,0,sizeof(block));
     block[8]=0xffu;block[9]=1u;store16(block+10,journal_blocks?6u:2u);
     uint32_t at=14u;
-    store16(block+FORMAT_CAT_NODE-2u,at);
+    store16(block+cnode-2u,at);
     uint8_t *value=block+at+format_key(block+at,1u,label,n);
     /* Directory threads are mandatory; the file-only thread-exists flag
      * must remain clear on a folder record (TN1150). */
@@ -872,21 +874,21 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     store32(value+20,now);store32(value+24,now);
     store16(value+42,0040755u);
     at=(uint32_t)(value-block)+88u;
-    store16(block+FORMAT_CAT_NODE-4u,at);
+    store16(block+cnode-4u,at);
     value=block+at+format_key(block+at,2u,NULL,0u);
     store16(value,3u);store32(value+4,1u);store16(value+8,n);
     memcpy(value+10u,label,2u*n);
     at=(uint32_t)(value-block)+10u+2u*n;
     if(journal_blocks){
-        at=format_journal_file(block,at,2u,".journal",16u,journal,journal_blocks,now);
-        at=format_journal_file(block,at,3u,".journal_info_block",17u,jib,1u,now);
-        at=format_journal_thread(block,at,4u,".journal",16u);
-        at=format_journal_thread(block,at,5u,".journal_info_block",17u);
-        store16(block+FORMAT_CAT_NODE-14u,at);
-    }else store16(block+FORMAT_CAT_NODE-6u,at);
-    rc=format_write(h,(uint64_t)(catalog+2u)*FORMAT_BLOCK,block,sizeof(block));
+        at=format_journal_file(block,at,2u,".journal",16u,journal,journal_blocks,now,unit,cnode);
+        at=format_journal_file(block,at,3u,".journal_info_block",17u,jib,1u,now,unit,cnode);
+        at=format_journal_thread(block,at,4u,".journal",16u,cnode);
+        at=format_journal_thread(block,at,5u,".journal_info_block",17u,cnode);
+        store16(block+cnode-14u,at);
+    }else store16(block+cnode-6u,at);
+    rc=format_write(h,(uint64_t)catalog*unit+cnode,block,cnode);
     if(rc!=IFS_FS_OK)return rc;
-    if(journal_blocks){rc=format_journal(h,jib,journal,journal_blocks);if(rc)return rc;}
+    if(journal_blocks){rc=format_journal(h,jib,journal,journal_blocks,unit);if(rc)return rc;}
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
     store16(vh,variant==5u?0x4858u:0x482bu);store16(vh+2,variant);
     store32(vh+4,journal_blocks?0x2100u:0x100u);
@@ -894,14 +896,14 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(journal_blocks){store32(vh+12,jib);store32(vh+32,2u);}
     store32(vh+16,now);store32(vh+20,now);store32(vh+28,now);
     /* Folder count excludes the root folder. */
-    store32(vh+40,FORMAT_BLOCK);store32(vh+44,blocks);
+    store32(vh+40,unit);store32(vh+44,blocks);
     store32(vh+48,blocks-used);store32(vh+52,next);
-    store32(vh+56,FORMAT_BLOCK);store32(vh+60,FORMAT_BLOCK);
+    store32(vh+56,unit);store32(vh+60,unit);
     store32(vh+64,journal_blocks?18u:16u);store32(vh+68,1u);
     store64(vh+72,1u); /* MacRoman encoding bitmap */
-    format_fork(vh+112,1u,bitmap_blocks);
-    format_fork(vh+192,extents,1u);
-    format_fork(vh+272,catalog,4u);
+    format_fork(vh+112,lead,bitmap_blocks,unit);
+    format_fork(vh+192,extents,eblocks,unit);
+    format_fork(vh+272,catalog,cblocks,unit);
     rc=format_write(h,h->volume_bytes-1024u,vh,sizeof(vh));
     if(rc!=IFS_FS_OK)return rc;
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
@@ -934,28 +936,35 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if((variant!=4u && variant!=5u) || flags ||
-       h->logical_sector_bytes>FORMAT_BLOCK || h->volume_bytes%FORMAT_BLOCK ||
-       h->volume_bytes/FORMAT_BLOCK<FORMAT_MIN_BLOCKS ||
-       h->volume_bytes/FORMAT_BLOCK>FORMAT_MAX_BLOCKS)return IFS_FS_UNSUPPORTED;
+       h->volume_bytes<(uint64_t)FORMAT_MIN_BLOCKS*FORMAT_BLOCK ||
+       h->volume_bytes>(uint64_t)FORMAT_MAX_BLOCKS*FORMAT_BLOCK)return IFS_FS_UNSUPPORTED;
     if(!label || !*label)label="Untitled";
     uint8_t encoded[510];uint16_t units=0;
     int name_rc=hfsplus_catalog_encode_label_v2(label,encoded,&units);
     if(name_rc)return name_rc;
-    uint32_t journal_blocks=0;
+    uint32_t journal_blocks=0,unit=FORMAT_BLOCK;
+    int sensitive=variant==5u;
+    uint64_t journal_bytes=0;
     const void *options=NULL;uint32_t option_bytes=0;
     int option_rc=ifs_fs_host_options_v2(h,"hfsplus",&options,&option_bytes);
     if(option_rc==IFS_FS_OK){
-        IfsHfsPlusFormatOptionsV2 opt;
-        if(option_bytes!=sizeof(opt))return IFS_FS_INVALID;
-        memcpy(&opt,options,sizeof(opt));
-        if(opt.structure_bytes!=sizeof(opt)||(opt.flags&~IFS_HFSPLUS_FORMAT_JOURNALLED))return IFS_FS_INVALID;
-        if(opt.flags&IFS_HFSPLUS_FORMAT_JOURNALLED){
-            uint64_t bytes=opt.journal_bytes?opt.journal_bytes:8ull*1024u*1024u;
-            if(bytes<256u*1024u||bytes%FORMAT_BLOCK||bytes>h->volume_bytes/4u||
-               bytes/FORMAT_BLOCK>UINT32_MAX)return IFS_FS_INVALID;
-            journal_blocks=(uint32_t)(bytes/FORMAT_BLOCK);
-        }else if(opt.journal_bytes)return IFS_FS_INVALID;
+        IfsHfsPlusFormatOptionsV2 opt={0};
+        if(option_bytes!=16u&&option_bytes!=sizeof(opt))return IFS_FS_INVALID;
+        memcpy(&opt,options,option_bytes);
+        if(opt.structure_bytes!=option_bytes||opt.reserved||
+           (opt.flags&~(IFS_HFSPLUS_FORMAT_JOURNALLED|IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD)))return IFS_FS_INVALID;
+        if(opt.allocation_block_bytes)unit=opt.allocation_block_bytes;
+        if(opt.flags&IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD){if(variant!=5u)return IFS_FS_INVALID;sensitive=0;}
+        if(opt.flags&IFS_HFSPLUS_FORMAT_JOURNALLED)
+            journal_bytes=opt.journal_bytes?opt.journal_bytes:8ull*1024u*1024u;
+        else if(opt.journal_bytes)return IFS_FS_INVALID;
     }else if(option_rc!=IFS_FS_NOT_FOUND)return option_rc;
+    if(unit<512u||unit>65536u||(unit&(unit-1u))||unit<h->logical_sector_bytes||
+       h->volume_bytes%unit)return IFS_FS_UNSUPPORTED;
+    if(journal_bytes){
+        if(journal_bytes<256u*1024u||journal_bytes%unit||journal_bytes>h->volume_bytes/4u)return IFS_FS_INVALID;
+        journal_blocks=(uint32_t)(journal_bytes/unit);
+    }
     lock_registry();
     if(formatting){unlock_registry();return IFS_FS_BUSY;}
     for(unsigned i=0u;i<HFSPLUS_MAX_SESSIONS;++i)
@@ -963,7 +972,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
             unlock_registry();return IFS_FS_BUSY;
         }
     formatting=1u;unlock_registry();
-    const int rc=format_impl(h,variant,encoded,units,journal_blocks);
+    const int rc=format_impl(h,variant,encoded,units,journal_blocks,unit,sensitive);
     lock_registry();formatting=0u;unlock_registry();
     return rc;
 }

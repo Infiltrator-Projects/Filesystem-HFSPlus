@@ -6,8 +6,11 @@
  * This is host-side configuration, never an on-disk structure. Zero journal
  * size selects the provider default. No options means non-journalled format. */
 #define IFS_HFSPLUS_FORMAT_JOURNALLED UINT32_C(1)
+#define IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD UINT32_C(2)
 typedef struct {
     uint32_t structure_bytes,flags;
     uint64_t journal_bytes;
+    /* Zero selects 4096 bytes. Powers of two from 512 to 65536 are supported. */
+    uint32_t allocation_block_bytes,reserved;
 } IfsHfsPlusFormatOptionsV2;
 #endif

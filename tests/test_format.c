@@ -823,6 +823,35 @@ int main(int argc,char **argv)
         CHECK(core->probe(&wrh,&detected)==IFS_FS_CORRUPT);
         close(wm.fd);
     }
+    /* Exercise non-default native allocation geometry, including journal
+     * files, writes across allocation boundaries, and HFSX case folding. */
+    for(uint32_t unit=512u;unit<=65536u;unit*=2u){
+        if(unit<m.sector)continue;
+        char geometry_path[]="/tmp/hfsplus-geometry-XXXXXX";
+        Media gm={.sector=m.sector,.bytes=m.bytes};
+        gm.fd=mkstemp(geometry_path);CHECK(gm.fd>=0);unlink(geometry_path);
+        CHECK(ftruncate(gm.fd,(off_t)gm.bytes)==0);
+        IfsFsHostRuntimeV2 gh=h;gh.context=&gm;
+        gh.capabilities&=~IFS_FS_HOST_DISCARD;gh.discard=NULL;
+        IfsHfsPlusFormatOptionsV2 go={.structure_bytes=sizeof(go),
+            .flags=IFS_HFSPLUS_FORMAT_JOURNALLED|(variant==5u?IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD:0u),
+            .journal_bytes=8u*1024u*1024u,.allocation_block_bytes=unit};
+        gh.options_format_id="hfsplus";gh.options_data=&go;gh.options_bytes=sizeof(go);
+        CHECK(vol->format(&gh,variant,"Geometry",0)==IFS_FS_OK);
+        CHECK(core->mount(&gh,&mount,&info)==IFS_FS_OK);
+        CHECK(core->create(mount,"/Case",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+        CHECK(core->write(mount,"/case",unit-2u,"cross",5)==IFS_FS_OK);
+        CHECK(core->read(mount,"/CASE",unit-2u,actual,5)==IFS_FS_OK&&!memcmp(actual,"cross",5));
+        CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+        CHECK(core->unmount(mount)==IFS_FS_OK);
+        uint8_t geometry_header[512];
+        CHECK(pread(gm.fd,geometry_header,sizeof(geometry_header),1024)==sizeof(geometry_header));
+        CHECK((((uint32_t)geometry_header[40]<<24)|((uint32_t)geometry_header[41]<<16)|
+               ((uint32_t)geometry_header[42]<<8)|geometry_header[43])==unit);
+        CHECK(core->mount(&gh,&mount,&info)==IFS_FS_OK);
+        CHECK(core->read(mount,"/case",unit-2u,actual,5)==IFS_FS_OK&&!memcmp(actual,"cross",5));
+        CHECK(core->unmount(mount)==IFS_FS_OK);close(gm.fd);
+    }
     result=0;
 done:
     close(m.fd);dlclose(lib);
