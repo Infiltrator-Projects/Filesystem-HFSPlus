@@ -1297,10 +1297,9 @@ static uint16_t hp_temp_key(uint32_t id,uint8_t name[510])
     for(unsigned i=0;i<n;++i)hp16(name+8+2*i,digits[n-1u-i]);
     return (uint16_t)(4u+n);
 }
-static int hp_is_temp(HpTxn *x,HpRec *r)
+static int hp_is_temp(uint32_t folder,HpRec *r)
 {
-    HpRec *folder=hp_private_folder(x);
-    if(!folder||!hp_id(r)||rd32(r->raw+2)!=hp_id(folder)||
+    if(!folder||!hp_id(r)||rd32(r->raw+2)!=folder||
        rd16(hp_value(r))!=2||hp_stub(r))return 0;
     uint8_t key[510];uint16_t n=hp_temp_key(hp_id(r),key);
     return rd16(r->raw+6)==n&&!memcmp(r->raw+8,key,2u*n);
@@ -1580,17 +1579,19 @@ int hfsplus_catalog_reap_v2(HfsPlusCatalogV2 *v,uint32_t id)
      * requires one transaction for the entire abandoned namespace. */
     for(;;){
         memset(x,0,sizeof(*x));rc=hp_load(x,v,0);uint32_t candidate=0;
-        if(!rc)rc=hp_check_namespace(x);
-        for(uint32_t i=0;!rc&&i<x->cat.n;++i){
+        HpRec *folder=rc?NULL:hp_private_folder(x);
+        uint32_t hidden=folder?hp_id(folder):0;
+        for(uint32_t i=0;hidden&&!rc&&i<x->cat.n;++i){
             if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
             HpRec *r=&x->cat.r[i];uint32_t rid=hp_id(r);
-            if((!id||id==rid)&&hp_is_temp(x,r)){
+            if((!id||id==rid)&&hp_is_temp(hidden,r)){
                 if(rd32(hp_value(r)+44)){rc=IFS_FS_CORRUPT;break;}
                 candidate=rid;break;
             }
         }
         if(!rc&&candidate){
-            rc=hp_erase(x,candidate);
+            rc=hp_check_namespace(x);
+            if(!rc)rc=hp_erase(x,candidate);
             if(!rc)rc=hp_counts(x);
             if(!rc)rc=hp_commit(x);
         }
