@@ -704,6 +704,7 @@ int main(int argc,char **argv)
         wm.fd=mkstemp(wrapper_path);CHECK(wm.fd>=0);unlink(wrapper_path);
         CHECK(ftruncate(wm.fd,(off_t)outer)==0);
         IfsFsHostRuntimeV2 wh=h;wh.context=&wm;wh.volume_bytes=inner;
+        wh.capabilities&=~IFS_FS_HOST_DISCARD;wh.discard=NULL;
         CHECK(vol->format(&wh,variant,"Wrapped",0)==IFS_FS_OK);
         CHECK(core->mount(&wh,&mount,&info)==IFS_FS_OK);
         CHECK(core->create(mount,"/inside",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
