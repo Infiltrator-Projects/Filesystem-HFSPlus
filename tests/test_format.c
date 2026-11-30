@@ -281,6 +281,19 @@ int main(int argc,char **argv)
     CHECK(meta->get_xattr(mount,"/target/moved/handle",attr,actual,2,&attr_bytes)==IFS_FS_NO_SPACE && !attr_bytes);
     CHECK(meta->get_xattr(mount,"/target/moved/handle",attr,actual,sizeof(actual),&attr_bytes)==IFS_FS_OK && attr_bytes==sizeof(binary_attr) && !memcmp(actual,binary_attr,attr_bytes));
     CHECK(meta->set_xattr(mount,"/target/moved/handle",attr,"replacement",11,2)==IFS_FS_OK);
+    uint8_t bigattr[12345],bigactual[12345];
+    for(unsigned a=0;a<sizeof(bigattr);++a)bigattr[a]=(uint8_t)(a*37u+(a>>8));
+    CHECK(meta->set_xattr(mount,"/target/moved/handle","user.fork",bigattr,sizeof(bigattr),1)==IFS_FS_OK);
+    CHECK(meta->get_xattr(mount,"/target/moved/handle","user.fork",NULL,0,&attr_bytes)==IFS_FS_OK && attr_bytes==sizeof(bigattr));
+    CHECK(meta->get_xattr(mount,"/target/moved/handle","user.fork",bigactual,sizeof(bigactual),&attr_bytes)==IFS_FS_OK &&
+          attr_bytes==sizeof(bigattr) && !memcmp(bigattr,bigactual,sizeof(bigattr)));
+    CHECK(meta->set_xattr(mount,"/target/moved/handle","user.convert",bigattr,sizeof(bigattr),0)==IFS_FS_OK);
+    CHECK(meta->set_xattr(mount,"/target/moved/handle","user.convert","inline",6,2)==IFS_FS_OK);
+    CHECK(meta->get_xattr(mount,"/target/moved/handle","user.convert",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK &&
+          attr_bytes==6 && !memcmp(actual,"inline",6));
+    CHECK(meta->set_xattr(mount,"/target/moved/handle","user.convert",bigattr,sizeof(bigattr),2)==IFS_FS_OK);
+    CHECK(meta->set_xattr(mount,"/target/moved/handle","user.convert",NULL,0,0)==IFS_FS_OK);
+    CHECK(meta->get_xattr(mount,"/target/moved/handle","user.convert",NULL,0,&attr_bytes)==IFS_FS_NOT_FOUND);
     CHECK(meta->set_xattr(mount,"/target/moved/handle","user.empty","",0,1)==IFS_FS_OK);
     CHECK(meta->get_xattr(mount,"/target/moved/handle","user.empty",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK && !attr_bytes);
     CHECK(meta->set_xattr(mount,"/target/moved/handle","user.empty",NULL,0,0)==IFS_FS_OK);
@@ -292,7 +305,7 @@ int main(int argc,char **argv)
         CHECK(meta->set_xattr(mount,"/target/moved/handle",path,payload,3802,0)==IFS_FS_OK);
     }
     CHECK(core->create(mount,"/target/deleteattr",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
-    CHECK(meta->set_xattr(mount,"/target/deleteattr",attr,"delete",6,0)==IFS_FS_OK);
+    CHECK(meta->set_xattr(mount,"/target/deleteattr",attr,bigattr,sizeof(bigattr),0)==IFS_FS_OK);
     CHECK(core->remove(mount,"/target/deleteattr")==IFS_FS_OK);
     uint8_t finder[32]={0};memcpy(finder,"TEXTttxt",8);
     CHECK(meta->set_xattr(mount,"/target/moved/handle","com.apple.FinderInfo",finder,32,0)==IFS_FS_OK);
@@ -329,6 +342,8 @@ int main(int argc,char **argv)
     CHECK(meta->get_xattr(mount,"/","user.root",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK && attr_bytes==4 && !memcmp(actual,"root",4));
     CHECK(meta->get_xattr(mount,"/target/moved/handle","user.large6",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK && attr_bytes==3802);
     for(unsigned a=0;a<3802;++a)CHECK(actual[a]==0x6a);
+    CHECK(meta->get_xattr(mount,"/target/moved/handle","user.fork",bigactual,sizeof(bigactual),&attr_bytes)==IFS_FS_OK &&
+          attr_bytes==sizeof(bigattr) && !memcmp(bigattr,bigactual,sizeof(bigattr)));
     CHECK(meta->set_xattr(mount,"/target/moved/handle",attr,"denied",6,0)==IFS_FS_ACCESS);
     CHECK(vol->check(mount,0,&errors)==IFS_FS_OK && !errors);
     CHECK(vol->scrub(mount,0,&errors)==IFS_FS_OK && !errors);

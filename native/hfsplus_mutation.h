@@ -308,6 +308,66 @@ static void hp_attr_flags(HpTxn *x,HpRec *r)
     }
     hp16(d+2,flags);
 }
+/* Fork-backed attributes use their own attribute-tree overflow records,
+ * not CNID-only records in the ordinary extents-overflow file. */
+static uint32_t hp_attr_group_end(const HpTxn *x,uint32_t at)
+{
+    const uint8_t *base=x->attrs.r[at].raw;
+    uint32_t end=at+1u;
+    while(end<x->attrs.n){
+        const uint8_t *r=x->attrs.r[end].raw;
+        if(rd32(base+4)!=rd32(r+4)||rd16(base+12)!=rd16(r+12)||
+           memcmp(base+14,r+14,2u*rd16(base+12)))break;
+        ++end;
+    }
+    return end;
+}
+static int hp_attr_extents(HpTxn *x,HpFork *f,const uint8_t *raw,uint32_t *accounted)
+{
+    unsigned empty=0;
+    for(unsigned k=0;k<8;++k){
+        uint32_t start=rd32(raw+8*k),count=rd32(raw+8*k+4);
+        if(!count){if(start)return IFS_FS_CORRUPT;empty=1;continue;}
+        if(empty||start>=x->blocks||count>x->blocks-start||
+           *accounted>f->blocks||count>f->blocks-*accounted)return IFS_FS_CORRUPT;
+        if(f->n==UINT32_MAX)return IFS_FS_NO_SPACE;
+        int rc=hp_reserve(x,(void**)&f->e,&f->cap,f->n+1,sizeof(*f->e));
+        if(rc)return rc;
+        f->e[f->n++]=(HfsPlusExtentV2){start,count};*accounted+=count;
+    }
+    if(*accounted<f->blocks&&empty)return IFS_FS_CORRUPT;
+    return IFS_FS_OK;
+}
+static int hp_attr_getfork(HpTxn *x,uint32_t at,HpFork *f)
+{
+    if(at>=x->attrs.n)return IFS_FS_INVALID;
+    const uint8_t *r=x->attrs.r[at].raw,*d=r+2u+rd16(r);
+    if(rd32(r+8)||rd32(d)!=0x20u)return IFS_FS_CORRUPT;
+    f->size=rd64(d+8);f->clump=rd32(d+16);f->blocks=rd32(d+20);
+    if(!f->blocks||f->blocks>x->blocks||f->size>(uint64_t)f->blocks*x->unit)return IFS_FS_CORRUPT;
+    uint32_t accounted=0,end=hp_attr_group_end(x,at);
+    int rc=hp_attr_extents(x,f,d+24,&accounted);
+    for(uint32_t i=at+1;!rc&&i<end;++i){
+        r=x->attrs.r[i].raw;d=r+2u+rd16(r);
+        if(rd32(d)!=0x30u||rd32(r+8)!=accounted||accounted>=f->blocks){rc=IFS_FS_CORRUPT;break;}
+        rc=hp_attr_extents(x,f,d+8,&accounted);
+    }
+    if(!rc&&accounted!=f->blocks)rc=IFS_FS_CORRUPT;
+    return rc;
+}
+static int hp_attr_delete_value(HpTxn *x,uint32_t at)
+{
+    if(at>=x->attrs.n)return IFS_FS_INVALID;
+    uint32_t end=hp_attr_group_end(x,at);
+    const uint8_t *r=x->attrs.r[at].raw,*d=r+2u+rd16(r);
+    if(rd32(d)==0x20u){
+        HpFork f={0};int rc=hp_attr_getfork(x,at,&f);
+        if(!rc)rc=hp_resize(x,&f,0,x->blocks,0);
+        hp_fork_free(x,&f);if(rc)return rc;
+    }else if(rd32(d)!=0x10u||end!=at+1)return IFS_FS_CORRUPT;
+    while(end>at){hp_attr_delete(x,at);--end;}
+    return IFS_FS_OK;
+}
 static int hp_attr_load(HpTxn *x)
 {
     if(!x->af.blocks&&!x->af.size)return IFS_FS_OK;
@@ -344,18 +404,35 @@ static int hp_attr_load(HpTxn *x)
                 }
             }
             const uint8_t *d=r+key;
-            if(rd32(d)!=0x10u){rc=IFS_FS_UNSUPPORTED;goto done;}
-            uint32_t bytes=rd32(d+12);
-            if(rd32(r+8)||rd32(d+4)||rd32(d+8)||bytes>b-a-key-16||
-               b-a-key-16-bytes>1u||((bytes&1u)?b-a-key-16!=bytes+1:b-a-key-16!=bytes)){
-                rc=IFS_FS_CORRUPT;goto done;
-            }
+            uint32_t type=rd32(d),left=b-a-key;
+            if(type==0x10u){
+                uint32_t bytes=rd32(d+12);
+                if(rd32(r+8)||rd32(d+4)||rd32(d+8)||bytes>left-16||
+                   left-16-bytes>1u||left-16-bytes!=(bytes&1u)){
+                    rc=IFS_FS_CORRUPT;goto done;
+                }
+            }else if(type==0x20u){
+                if(rd32(r+8)||left!=88u||rd32(d+4)){rc=IFS_FS_CORRUPT;goto done;}
+            }else if(type==0x30u){
+                if(!rd32(r+8)||left!=72u||rd32(d+4)){rc=IFS_FS_CORRUPT;goto done;}
+            }else{rc=IFS_FS_UNSUPPORTED;goto done;}
             if(x->attrs.n&&hp_attr_cmp(x->attrs.r[x->attrs.n-1].raw,r)>=0){rc=IFS_FS_CORRUPT;goto done;}
             rc=hp_attr_add(x,x->attrs.n,r,b-a);if(rc)goto done;
         }
         prev=cur;cur=rd32(node);
     }
     if(x->attrs.n!=expected)rc=IFS_FS_CORRUPT;
+    for(uint32_t i=0;!rc&&i<x->attrs.n;){
+        const uint8_t *r=x->attrs.r[i].raw,*d=r+2u+rd16(r);
+        uint32_t end=hp_attr_group_end(x,i);
+        if(rd32(r+8)){rc=IFS_FS_CORRUPT;break;}
+        if(rd32(d)==0x20u){
+            HpFork f={0};rc=hp_attr_getfork(x,i,&f);
+            if(!rc)rc=hp_claim(x,&f);
+            hp_fork_free(x,&f);
+        }else if(rd32(d)!=0x10u||end!=i+1u)rc=IFS_FS_CORRUPT;
+        i=end;
+    }
 done:hp_free(x,node);return rc;
 }
 static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
@@ -414,8 +491,8 @@ static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
             if(rd32(d+8)!=next||next>=rd32(raw+12))return IFS_FS_CORRUPT;
         }
     }
-    /* Inline attributes have no external data extents. Attribute-fork
-     * records remain explicitly unsupported until their owner walker exists. */
+    /* Attribute-fork blocks were claimed by their own tree walker above;
+     * exact allocator ownership includes those external payloads. */
     uint32_t free=0;
     for(uint32_t b=0;b<x->blocks;++b){if(hp_bit(x->map,b)!=hp_bit(x->owned,b))return IFS_FS_CORRUPT;if(!hp_bit(x->map,b))++free;}
     if(free!=rd32(x->vh+48))return IFS_FS_CORRUPT;
@@ -673,8 +750,11 @@ static int hp_erase(HpTxn *x,uint32_t id)
             hp_fork_free(x,&f);if(rc)return rc;
         }
     }else return IFS_FS_CORRUPT;
-    for(uint32_t i=0;i<x->attrs.n;)
-        if(rd32(x->attrs.r[i].raw+4)==id)hp_attr_delete(x,i);else ++i;
+    for(uint32_t i=0;i<x->attrs.n;){
+        if(rd32(x->attrs.r[i].raw+4)==id){
+            int rc=hp_attr_delete_value(x,i);if(rc)return rc;
+        }else ++i;
+    }
     for(uint32_t i=0;i<x->cat.n;){HpRec *a=&x->cat.r[i];if(hp_id(a)==id||(!rd16(a->raw+6)&&rd32(a->raw+2)==id))hp_delete(&x->cat,i);else ++i;}
     return IFS_FS_OK;
 }
@@ -1224,11 +1304,67 @@ int hfsplus_catalog_get_xattr_v2(HfsPlusCatalogV2 *v,const char *path,const char
             else{
                 const uint8_t *raw=x->attrs.r[at].raw;
                 const uint8_t *d=raw+2u+rd16(raw);
-                rc=hp_attr_copy(d+16,rd32(d+12),data,cap,bytes);
+                if(rd32(d)==0x10u)rc=hp_attr_copy(d+16,rd32(d+12),data,cap,bytes);
+                else{
+                    HpFork f={0};rc=hp_attr_getfork(x,at,&f);
+                    if(!rc){
+                        if(f.size>UINT32_MAX)rc=IFS_FS_UNSUPPORTED;
+                        else if(!data&&!cap)*bytes=(uint32_t)f.size;
+                        else if(f.size>cap)rc=IFS_FS_NO_SPACE;
+                        else{
+                            rc=hp_fread(x,&f,0,data,(uint32_t)f.size);
+                            if(!rc)*bytes=(uint32_t)f.size;
+                        }
+                    }
+                    hp_fork_free(x,&f);
+                }
             }
         }
     }
     hp_dispose(x);h->release(h->context,x);return rc;
+}
+static int hp_attr_store(HpTxn *x,uint32_t at,const uint8_t *key,const void *data,uint32_t bytes)
+{
+    uint32_t k=2u+rd16(key);
+    if(!x->at.size){
+        x->at.size=8192u;x->af.clump=8192u;hp32(x->at.hdr+46,8192u);
+    }
+    int rc=IFS_FS_OK;
+    if(bytes<=3802u&&k+16u+bytes+(bytes&1u)<=x->at.size-18u){
+        uint32_t total=k+16u+bytes+(bytes&1u);
+        uint8_t *rec=hp_alloc(x,total);if(!rec)return IFS_FS_NO_MEMORY;
+        memset(rec,0,total);memcpy(rec,key,k);
+        hp32(rec+k,0x10u);hp32(rec+k+12,bytes);
+        if(bytes)memcpy(rec+k+16,data,bytes);
+        rc=hp_attr_add(x,at,rec,total);hp_free(x,rec);
+    }else{
+        if(!bytes||k+88u>x->at.size-18u)return IFS_FS_NO_SPACE;
+        HpFork f={.size=bytes};
+        uint32_t wanted=bytes/x->unit+(bytes%x->unit!=0u);
+        rc=hp_resize(x,&f,wanted,x->blocks,1);
+        if(!rc)rc=hp_fstage(x,&f,0,data,bytes);
+        uint32_t logical=0;
+        for(uint32_t i=0;!rc&&i<f.n;){
+            uint8_t rec[356]={0};memcpy(rec,key,k);
+            uint8_t *d=rec+k,*ext;
+            uint32_t total;
+            if(!i){
+                hp32(d,0x20u);hp64(d+8,f.size);hp32(d+16,f.clump);hp32(d+20,f.blocks);
+                ext=d+24;total=k+88u;
+            }else{
+                hp32(rec+8,logical);hp32(d,0x30u);ext=d+8;total=k+72u;
+            }
+            for(unsigned j=0;j<8&&i<f.n;++j,++i){
+                hp32(ext+8*j,f.e[i].start);hp32(ext+8*j+4,f.e[i].count);
+                logical+=f.e[i].count;
+            }
+            rc=hp_attr_add(x,at++,rec,total);
+        }
+        if(!rc&&logical!=f.blocks)rc=IFS_FS_CORRUPT;
+        hp_fork_free(x,&f);
+    }
+    if(!rc)x->attr_dirty=1;
+    return rc;
 }
 int hfsplus_catalog_set_xattr_v2(HfsPlusCatalogV2 *v,const char *path,const char *name,const void *data,uint32_t bytes,uint32_t flags)
 {
@@ -1265,29 +1401,9 @@ int hfsplus_catalog_set_xattr_v2(HfsPlusCatalogV2 *v,const char *path,const char
             int found;uint32_t at=hp_attr_position(x,key,&found);
             if(flags==1&&found)rc=IFS_FS_EXISTS;
             else if((flags==2||!data)&&!found)rc=IFS_FS_NOT_FOUND;
-            else if(!data)hp_attr_delete(x,at);
             else{
-                uint32_t k=2u+rd16(key),size=x->at.size?x->at.size:8192u;
-                if(bytes>3802u||k+16u+bytes+(bytes&1u)>size-18u)rc=IFS_FS_NO_SPACE;
-                else{
-                    uint32_t total=k+16u+bytes+(bytes&1u);
-                    uint8_t *rec=hp_alloc(x,total);
-                    if(!rec)rc=IFS_FS_NO_MEMORY;
-                    else{
-                        memset(rec,0,total);memcpy(rec,key,k);
-                        hp32(rec+k,0x10u);hp32(rec+k+12,bytes);
-                        if(bytes)memcpy(rec+k+16,data,bytes);
-                        if(found)hp_attr_delete(x,at);
-                        rc=hp_attr_add(x,at,rec,total);hp_free(x,rec);
-                        if(!rc){
-                            if(!x->at.size){
-                                x->at.size=8192u;x->af.clump=8192u;
-                                hp32(x->at.hdr+46,8192u);
-                            }
-                            x->attr_dirty=1;
-                        }
-                    }
-                }
+                if(found)rc=hp_attr_delete_value(x,at);
+                if(!rc&&data)rc=hp_attr_store(x,at,key,data,bytes);
             }
             if(!rc)hp_attr_flags(x,r);
         }
