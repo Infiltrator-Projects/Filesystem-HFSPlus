@@ -341,7 +341,7 @@ static int journal_prepare(HfsPlusCatalogV2 *v,const uint8_t *vh)
            start%header||end%header)return IFS_FS_CORRUPT;
         if(magic==0x4a4e4c78u&&journal_checksum_v2(raw,sizeof(raw),36)!=journal_u32(raw+36,little))
             return IFS_FS_CORRUPT;
-        v->journal_header_bytes=header;
+        v->journal_header_bytes=header;v->journal_start=start;v->journal_end=end;
         if(start!=end){
             /* TN1150 forbids replay when the last writer is not known
              * to implement this journal format. Physical replay is a
@@ -726,9 +726,8 @@ static int validate_allocation_snapshot(HfsPlusCatalogV2 *v)
     int rc=catalog_read_bytes(v,1024u,header,sizeof(header));
     if(rc!=IFS_FS_OK)return rc;
     const uint32_t attrs=rd32(header+4u);
-    if(!(attrs&(1u<<8)) || (attrs&(1u<<11)))return IFS_FS_CORRUPT;
-    if(attrs&(1u<<13))return IFS_FS_UNSUPPORTED;
-    if(rd32(header+364u)){
+    if((!(attrs&(1u<<8))&&!v->journal_replayed) || (attrs&(1u<<11)))return IFS_FS_CORRUPT;
+    if((attrs&(1u<<13))||rd32(header+364u)){
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
         uint64_t errors=0;
         return hfsplus_catalog_check_v2(v,0,&errors,0);

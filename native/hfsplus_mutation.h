@@ -18,7 +18,7 @@ typedef struct {
     uint32_t unit,blocks,mapbytes,sector;
     uint64_t alt;
     uint8_t vh[512],old[512],oldalt[512],*map,*owned,*reserve_map;
-    unsigned verify_patches;
+    unsigned verify_patches,overlay_reads;
     HpRecords cat,ext;
     HpFork cf,ef,bf,af,sf;
     HpTree ct,et,at;
@@ -31,7 +31,7 @@ static void hp32(uint8_t *p,uint32_t x){hp16(p,x>>16);hp16(p+2,x);}
 static void hp64(uint8_t *p,uint64_t x){hp32(p,(uint32_t)(x>>32));hp32(p+4,(uint32_t)x);}
 static void *hp_alloc(HpTxn *x,size_t n){return x->h->allocate(x->h->context,n);}
 static void hp_free(HpTxn *x,void *p){if(p)x->h->release(x->h->context,p);}
-static int hp_read(HpTxn *x,uint64_t at,void *p,uint32_t n){return ifs_fs_host_read_bytes_v2(x->h,at,p,n);}
+static int hp_read(HpTxn *x,uint64_t at,void *p,uint32_t n){return x->overlay_reads?catalog_read_bytes(x->v,at,p,n):ifs_fs_host_read_bytes_v2(x->h,at,p,n);}
 static int hp_write(HpTxn *x,uint64_t at,const void *p,uint32_t n){return ifs_fs_host_write_bytes_v2(x->h,at,p,n);}
 static int hp_cancel(HpTxn *x){return x->h->cancelled&&x->h->cancelled(x->h->context);}
 static uint32_t hp_now(HpTxn *x){
@@ -538,14 +538,15 @@ static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
     x->v=v;x->h=v->host;x->unit=v->block_bytes;x->blocks=v->blocks;x->mapbytes=v->bitmap_bytes;
     x->sector=x->h->logical_sector_bytes;x->alt=(uint64_t)x->blocks*x->unit-1024;
     if(v->mutation_fault)return IFS_FS_IO_ERROR;
+    if(v->journal_replayed&&!checking)return IFS_FS_UNSUPPORTED;
+    x->overlay_reads=checking&&v->journal_replayed;
     if(!checking&&((x->h->capabilities&IFS_FS_HOST_READ_ONLY)||!(x->h->capabilities&IFS_FS_HOST_EXCLUSIVE)||
        !(x->h->capabilities&IFS_FS_HOST_DURABLE)||!x->h->write_at||!x->h->flush))return IFS_FS_ACCESS;
     int rc=hp_read(x,1024,x->old,512);if(rc)return rc;
     memcpy(x->vh,x->old,512);rc=hp_read(x,x->alt,x->oldalt,512);if(rc)return rc;
     uint32_t attrs=rd32(x->vh+4);
-    if(v->journal_replayed)return IFS_FS_UNSUPPORTED;
     if(checking){
-        if((attrs&(1u<<11))||!(attrs&(1u<<8)))return IFS_FS_CORRUPT;
+        if((attrs&(1u<<11))||(!(attrs&(1u<<8))&&!v->journal_replayed))return IFS_FS_CORRUPT;
         if(rd32(x->vh+432+12))return IFS_FS_UNSUPPORTED;
     }else if((attrs&((1u<<11)|(1u<<15)|(1u<<7)))||!(attrs&(1u<<8)))return IFS_FS_ACCESS;
     if(attrs&(1u<<13)){
@@ -1340,6 +1341,88 @@ static int hp_check_namespace_counts(HpTxn *x,uint64_t *repairs)
 }
 static int hp_check_namespace(HpTxn *x)
 {return hp_check_namespace_counts(x,NULL);}
+/* Replay only a complete, validated transaction whose final volume
+ * header is clean. Never assert a clean unmount on behalf of a foreign
+ * writer: orphan cleanup of a dirty foreign volume is separate. Keep
+ * the journal active on every failure before the home-write barrier. */
+int hfsplus_catalog_replay_v2(const IfsFsHostRuntimeV2 *h)
+{
+    if(!ifs_fs_host_v2_valid(h)||(h->capabilities&IFS_FS_HOST_READ_ONLY))
+        return IFS_FS_ACCESS;
+    IfsFsHostRuntimeV2 ro={0};
+    memcpy(&ro,h,h->structure_bytes<sizeof(ro)?h->structure_bytes:sizeof(ro));
+    ro.capabilities=(ro.capabilities|IFS_FS_HOST_READ_ONLY)&~IFS_FS_HOST_DISCARD;
+    ro.write_at=NULL;ro.flush=NULL;ro.discard=NULL;
+    HfsPlusCatalogV2 v={0};
+    int rc=hfsplus_catalog_open_v2(&ro,&v);
+    if(rc)return rc;
+    if(!v.journal_replayed||v.journal_header_bytes!=h->logical_sector_bytes){
+        hfsplus_catalog_close_v2(&v);return IFS_FS_UNSUPPORTED;
+    }
+    HpTxn *x=h->allocate(h->context,sizeof(*x));
+    if(!x){hfsplus_catalog_close_v2(&v);return IFS_FS_NO_MEMORY;}
+    memset(x,0,sizeof(*x));
+    rc=hp_load(x,&v,1);
+    if(!rc)rc=hp_check_namespace(x);
+    if(!rc&&(!(rd32(x->vh+4)&(1u<<8))||
+             (rd32(x->vh+4)&((1u<<15)|(1u<<7)))))rc=IFS_FS_UNSUPPORTED;
+    const uint32_t sector=h->logical_sector_bytes;
+    for(uint32_t i=0;i<v.journal_count&&!rc;++i)
+        if(v.journal_spans[i].target%sector||v.journal_spans[i].length%sector||
+           v.journal_spans[i].ring_offset%sector)rc=IFS_FS_UNSUPPORTED;
+    uint8_t *header=NULL,*data=NULL,*verify=NULL;
+    if(!rc){
+        header=h->allocate(h->context,sector);
+        data=h->allocate(h->context,sector);
+        verify=h->allocate(h->context,sector);
+        if(!header||!data||!verify)rc=IFS_FS_NO_MEMORY;
+    }
+    int le=0;
+    if(!rc){
+        rc=ifs_fs_host_read_bytes_v2(h,v.journal_offset,header,sector);
+        if(!rc){
+            le=journal_u32(header+4,1)==0x12345678u;
+            if((!le&&rd32(header+4)!=0x12345678u)||
+               journal_u32(header,le)!=0x4a4e4c78u||
+               journal_u64(header+8,le)!=v.journal_start||
+               journal_u64(header+16,le)!=v.journal_end||
+               journal_u64(header+24,le)!=v.journal_size||
+               journal_u32(header+40,le)!=sector||
+               journal_checksum_v2(header,44,36)!=journal_u32(header+36,le))
+                rc=IFS_FS_BUSY;
+        }
+    }
+    if(!rc&&h->cancelled&&h->cancelled(h->context))rc=IFS_FS_BUSY;
+    for(uint32_t i=0;i<v.journal_count&&!rc;++i){
+        const HfsPlusJournalSpanV2 *s=&v.journal_spans[i];
+        for(uint32_t off=0;off<s->length&&!rc;off+=sector){
+            rc=journal_ring_read(&v,journal_advance(&v,s->ring_offset,off),data,sector);
+            if(!rc)rc=ifs_fs_host_write_bytes_v2(h,s->target+off,data,sector);
+        }
+    }
+    if(!rc&&h->flush(h->context))rc=IFS_FS_IO_ERROR;
+    /* Compare every home sector against the final chronological overlay,
+     * including sectors touched more than once by the active ring. */
+    for(uint32_t i=0;i<v.journal_count&&!rc;++i){
+        const HfsPlusJournalSpanV2 *s=&v.journal_spans[i];
+        for(uint32_t off=0;off<s->length&&!rc;off+=sector){
+            rc=catalog_read_bytes(&v,s->target+off,data,sector);
+            if(!rc)rc=ifs_fs_host_read_bytes_v2(h,s->target+off,verify,sector);
+            if(!rc&&memcmp(data,verify,sector))rc=IFS_FS_IO_ERROR;
+        }
+    }
+    if(!rc){
+        hp_j64(header+8,v.journal_end,le);
+        hp_j32(header+36,journal_checksum_v2(header,44,36),le);
+        rc=ifs_fs_host_write_bytes_v2(h,v.journal_offset,header,sector);
+        if(!rc&&h->flush(h->context))rc=IFS_FS_IO_ERROR;
+    }
+    if(header)h->release(h->context,header);
+    if(data)h->release(h->context,data);
+    if(verify)h->release(h->context,verify);
+    hp_dispose(x);h->release(h->context,x);hfsplus_catalog_close_v2(&v);
+    return rc;
+}
 /* Rebuild only mandatory reverse mappings whose forward record survived
  * and whose identity and ancestry have already been verified. Insertion
  * can move the sorted record vector, so copy the key first and restart. */

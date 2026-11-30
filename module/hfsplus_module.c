@@ -174,6 +174,12 @@ static int mount_volume(const IfsFsHostRuntimeV2 *host,void **volume,
     slot->host.structure_bytes=(uint32_t)copied;
     slot->info=measured;
     rc=hfsplus_catalog_open_v2(&slot->host,&slot->catalog);
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+    if(writable&&rc==IFS_FS_UNSUPPORTED){
+        rc=hfsplus_catalog_replay_v2(&slot->host);
+        if(!rc)rc=hfsplus_catalog_open_v2(&slot->host,&slot->catalog);
+    }
+#endif
     if (rc!=IFS_FS_OK) {
         slot->host=(IfsFsHostRuntimeV2){0};
         slot->info=(IfsFsVolumeInfoV2){0};

@@ -23,7 +23,7 @@ typedef struct {
     const IfsFsHostRuntimeV2 *host;
     uint32_t block_bytes, blocks, node_bytes, node_count, leaf_head;
     uint32_t variant,free_blocks,journal_info_block,journal_header_bytes;
-    uint64_t journal_offset,journal_size;
+    uint64_t journal_offset,journal_size,journal_start,journal_end;
     HfsPlusJournalSpanV2 *journal_spans;
     uint32_t journal_count,journal_capacity;
     uint8_t case_sensitive,journalled,journal_replayed;
@@ -46,6 +46,7 @@ int hfsplus_allocation_map_v2(HfsPlusCatalogV2 *,uint64_t,IfsFsAllocationRangeV2
                              uint32_t,uint32_t *);
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
 int hfsplus_catalog_mutable_v2(HfsPlusCatalogV2 *);
+int hfsplus_catalog_replay_v2(const IfsFsHostRuntimeV2 *);
 int hfsplus_catalog_reserved_path_v2(const HfsPlusCatalogV2 *,const char *);
 int hfsplus_catalog_get_acl_v2(HfsPlusCatalogV2 *,const char *,void *,uint32_t,uint32_t *);
 int hfsplus_catalog_set_acl_v2(HfsPlusCatalogV2 *,const char *,const void *,uint32_t);
