@@ -46,7 +46,7 @@ static int hp_dynamic(HpBits *b,HpHuff *literal,HpHuff *distance)
     for(uint32_t i=0;i<nl+nd;){
         rc=hp_huff_symbol(b,&code,&x);if(rc)return rc;
         if(x<16u){lens[i++]=(uint8_t)x;continue;}
-        uint32_t count;uint8_t value=0;
+        uint32_t count=0;uint8_t value=0;
         if(x==16u){if(!i)return IFS_FS_CORRUPT;value=lens[i-1];rc=hp_bits(b,2,&count);count+=3;}
         else if(x==17u){rc=hp_bits(b,3,&count);count+=3;}
         else if(x==18u){rc=hp_bits(b,7,&count);count+=11;}

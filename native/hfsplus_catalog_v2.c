@@ -917,6 +917,64 @@ static int hp_decmpfs_attr(const HfsPlusCatalogV2 *v,uint32_t id,uint8_t *out,ui
     if(rc)*bytes=0;
     return rc;
 }
+/* Native type 4: Resource Manager data area contains a big-endian
+ * resource length, then a little-endian chunk table. Chunk offsets
+ * are relative to the count field, not the beginning of the fork.
+ * Only the requested chunks are inflated; memory use is independent
+ * of the logical size. Validate the entire table before copying data. */
+static int hp_decmpfs_resource(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
+                              uint64_t logical,uint64_t offset,void *dst,uint32_t n,int read)
+{
+    if(read&&(offset>logical||n>logical-offset||(!dst&&n)))return IFS_FS_INVALID;
+    const HfsPlusForkV2 *f=&e->resource;
+    int rc=validate_extent_allocation(v,f);if(rc)return rc;
+    if(f->length<20u)return IFS_FS_CORRUPT;
+    uint8_t header[16],word[8];
+    rc=fork_read_raw(v,f,0,header,sizeof(header));if(rc)return rc;
+    uint64_t data_at=rd32(header),map_at=rd32(header+4),data_len=rd32(header+8),map_len=rd32(header+12);
+    if(data_at<16u||data_at>f->length||data_len<8u||data_len>f->length-data_at||
+       map_at<data_at+data_len||map_at>f->length||map_len>f->length-map_at)return IFS_FS_CORRUPT;
+    rc=fork_read_raw(v,f,data_at,word,sizeof(word));if(rc)return rc;
+    uint64_t base=data_at+4u,resource_len=rd32(word),count=journal_u32(word+4,1);
+    uint64_t expected=logical/65536u+(logical%65536u!=0u);
+    if(resource_len>data_len-4u||resource_len<4u||count!=expected||
+       count>(resource_len-4u)/8u)return IFS_FS_CORRUPT;
+    uint64_t previous=4u+8u*count;
+    for(uint64_t i=0;i<count;++i){
+        if(v->host->cancelled&&v->host->cancelled(v->host->context))return IFS_FS_BUSY;
+        rc=fork_read_raw(v,f,base+4u+8u*i,word,sizeof(word));if(rc)return rc;
+        uint64_t at=journal_u32(word,1),bytes=journal_u32(word+4,1);
+        if(at<previous||at>resource_len||!bytes||bytes>65536u+1024u||
+           bytes>resource_len-at)return IFS_FS_CORRUPT;
+        previous=at+bytes;
+    }
+    if(!read||!n)return IFS_FS_OK;
+    uint8_t *packed=v->host->allocate(v->host->context,65536u+1024u);
+    uint8_t *decoded=v->host->allocate(v->host->context,65536u);
+    if(!packed||!decoded)rc=IFS_FS_NO_MEMORY;
+    uint8_t *out=dst;
+    while(!rc&&n){
+        if(v->host->cancelled&&v->host->cancelled(v->host->context)){rc=IFS_FS_BUSY;break;}
+        uint64_t i=offset/65536u,chunk_start=i*65536u;
+        uint32_t size=logical-chunk_start>65536u?65536u:(uint32_t)(logical-chunk_start);
+        rc=fork_read_raw(v,f,base+4u+8u*i,word,sizeof(word));if(rc)break;
+        uint32_t at=journal_u32(word,1),bytes=journal_u32(word+4,1);
+        if(!bytes||bytes>65536u+1024u||at>resource_len||bytes>resource_len-at){rc=IFS_FS_CORRUPT;break;}
+        rc=fork_read_raw(v,f,base+at,packed,bytes);if(rc)break;
+        const uint8_t *plain=decoded;
+        if((packed[0]&15u)==15u){
+            if(bytes!=size+1u){rc=IFS_FS_CORRUPT;break;}
+            plain=packed+1;
+        }else rc=hp_zlib(packed,bytes,decoded,size);
+        if(rc)break;
+        uint32_t within=(uint32_t)(offset-chunk_start),take=size-within;
+        if(take>n)take=n;
+        memcpy(out,plain+within,take);out+=take;offset+=take;n-=take;
+    }
+    if(packed)v->host->release(v->host->context,packed);
+    if(decoded)v->host->release(v->host->context,decoded);
+    return rc;
+}
 static int hp_decmpfs(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
                       uint64_t offset,void *dst,uint32_t n,uint64_t *size,int read)
 {
@@ -953,7 +1011,10 @@ static int hp_decmpfs(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
                         }
                     }
                 }
-            }else if(type==4u||type==7u||type==8u||type==9u||type==10u||type==11u||type==12u){
+            }else if(type==4u){
+                if(payload)rc=IFS_FS_CORRUPT;
+                else rc=hp_decmpfs_resource(v,e,logical,offset,dst,n,read);
+            }else if(type==7u||type==8u||type==9u||type==10u||type==11u||type==12u){
                 if(read)rc=IFS_FS_UNSUPPORTED;
             }else rc=IFS_FS_UNSUPPORTED;
         }

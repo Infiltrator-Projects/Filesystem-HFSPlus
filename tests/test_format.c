@@ -553,11 +553,32 @@ int main(int argc,char **argv)
     CHECK(vol->format(&ch,variant,"Compression",0)==IFS_FS_OK);
     CHECK(core->mount(&ch,&mount,&info)==IFS_FS_OK);
     CHECK(core->create(mount,"/packed",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->create(mount,"/forked",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(mount,"/ordinary",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->write(mount,"/ordinary",0,"safe",4)==IFS_FS_OK);
     const uint8_t compressed[]={0x66,0x70,0x6d,0x63,3,0,0,0,0xf0,0x0a,0,0,0,0,0,0,
         120,156,243,75,44,201,44,75,85,72,206,207,45,40,74,45,46,78,77,81,240,112,11,86,8,200,41,45,214,83,240,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,226,114,0,169,166,213,10};
     CHECK(meta->set_xattr(mount,"/packed","com.apple.decmpft",compressed,sizeof(compressed),0)==IFS_FS_OK);
+    const uint8_t fork_attr[]={0x66,0x70,0x6d,0x63,4,0,0,0,0xf0,0x0a,1,0,0,0,0,0};
+    const uint8_t dynamic_chunk[]={120,156,237,195,1,13,0,0,8,3,160,108,215,247,207,100,16,97,35,179,141,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,239,31,223,29,131,223};
+    uint8_t resource_fork[3400]={0};
+    const uint32_t rsrc_len=20u+sizeof(dynamic_chunk)+2801u,rsrc_end=260u+rsrc_len;
+    test_put32(resource_fork,256);test_put32(resource_fork+4,rsrc_end);
+    test_put32(resource_fork+8,rsrc_end-256u);test_put32(resource_fork+12,50);
+    test_put32(resource_fork+256,rsrc_len);
+    resource_fork[260]=2;resource_fork[264]=20;resource_fork[268]=sizeof(dynamic_chunk);
+    resource_fork[272]=20u+sizeof(dynamic_chunk);
+    resource_fork[276]=0xf1;resource_fork[277]=0x0a;
+    memcpy(resource_fork+280,dynamic_chunk,sizeof(dynamic_chunk));
+    resource_fork[280+sizeof(dynamic_chunk)]=0xff;
+    for(unsigned k=0;k<100;++k)memcpy(resource_fork+281+sizeof(dynamic_chunk)+28*k,"Native compressed HFS Plus. ",28);
+    /* A classic cmpf resource-map footer matching the native resource type. */
+    resource_fork[rsrc_end+25]=0x1c;resource_fork[rsrc_end+27]=0x32;
+    memcpy(resource_fork+rsrc_end+30,"cmpf",4);
+    resource_fork[rsrc_end+37]=0x0a;resource_fork[rsrc_end+39]=1;
+    resource_fork[rsrc_end+40]=0xff;resource_fork[rsrc_end+41]=0xff;
+    CHECK(streams->write(mount,"/forked","com.apple.ResourceFork",0,resource_fork,rsrc_end+50,&stream_bytes)==IFS_FS_OK&&stream_bytes==rsrc_end+50);
+    CHECK(meta->set_xattr(mount,"/forked","com.apple.decmpft",fork_attr,sizeof(fork_attr),0)==IFS_FS_OK);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(pread(cm.fd,vh,512,1024)==512);
     uint64_t attr_at=((uint64_t)vh[368]<<24|(uint64_t)vh[369]<<16|(uint64_t)vh[370]<<8|vh[371])*4096u;
@@ -566,9 +587,13 @@ int main(int argc,char **argv)
     uint32_t leaf=(uint32_t)cn[24]<<24|(uint32_t)cn[25]<<16|(uint32_t)cn[26]<<8|cn[27];
     CHECK(leaf==1u);
     CHECK(pread(cm.fd,cn,sizeof(cn),(off_t)(attr_at+8192u))==sizeof(cn));
-    uint32_t start=(uint32_t)cn[8190]<<8|cn[8191];
-    CHECK(start==14u&&cn[start+14+2*16+1]=='t');
-    cn[start+14+2*16+1]='s';
+    uint32_t acount=(uint32_t)cn[10]<<8|cn[11];
+    CHECK(acount==2u);
+    for(uint32_t i=0;i<acount;++i){
+        uint32_t start=(uint32_t)cn[8192-2*(i+1)]<<8|cn[8193-2*(i+1)];
+        CHECK(cn[start+14+2*16+1]=='t');
+        cn[start+14+2*16+1]='s';
+    }
     CHECK(pwrite(cm.fd,cn,sizeof(cn),(off_t)(attr_at+8192u))==sizeof(cn));
     CHECK(pread(cm.fd,cn,sizeof(cn),(off_t)cat_at)==sizeof(cn));
     leaf=(uint32_t)cn[24]<<24|(uint32_t)cn[25]<<16|(uint32_t)cn[26]<<8|cn[27];
@@ -578,11 +603,14 @@ int main(int argc,char **argv)
     for(uint32_t i=0;i<records;++i){
         uint32_t at=(uint32_t)cn[8192-2*(i+1)]<<8|cn[8193-2*(i+1)];
         if(cn[at+6]||cn[at+7]!=6u)continue;
-        const char *packed="packed";unsigned equal=1;
-        for(unsigned k=0;k<6;++k)if(cn[at+8+2*k]||cn[at+9+2*k]!=(uint8_t)packed[k])equal=0;
-        if(equal){uint32_t key=2u+((uint32_t)cn[at]<<8|cn[at+1]);cn[at+key+41]|=0x20u;++found;}
+        const char *packed="packed",*forked="forked";unsigned a=1,b=1;
+        for(unsigned k=0;k<6;++k){
+            if(cn[at+8+2*k]||cn[at+9+2*k]!=(uint8_t)packed[k])a=0;
+            if(cn[at+8+2*k]||cn[at+9+2*k]!=(uint8_t)forked[k])b=0;
+        }
+        if(a||b){uint32_t key=2u+((uint32_t)cn[at]<<8|cn[at+1]);cn[at+key+41]|=0x20u;++found;}
     }
-    CHECK(found==1u);
+    CHECK(found==2u);
     CHECK(pwrite(cm.fd,cn,sizeof(cn),(off_t)(cat_at+8192u))==sizeof(cn));
     CHECK(fsync(cm.fd)==0);
     CHECK(core->mount(&cr,&mount,&info)==IFS_FS_OK);
@@ -592,6 +620,13 @@ int main(int argc,char **argv)
     for(unsigned k=0;k<100;++k)CHECK(!memcmp(actual+28*k,"Native compressed HFS Plus. ",28));
     CHECK(handles->open(mount,"/packed",IFS_FS_OPEN_READ,&file)==IFS_FS_OK);
     CHECK(handles->pread(mount,file,2790u,actual,sizeof(actual),&transferred)==IFS_FS_OK&&transferred==10u);
+    CHECK(!memcmp(actual,"HFS Plus. ",10));
+    CHECK(handles->close(mount,file)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/forked",&entry)==IFS_FS_OK&&entry.size_bytes==68336u);
+    CHECK(core->read(mount,"/forked",65532u,actual,32)==IFS_FS_OK&&
+          !memcmp(actual,"ABCDNative compressed HFS Plus. ",32));
+    CHECK(handles->open(mount,"/forked",IFS_FS_OPEN_READ,&file)==IFS_FS_OK);
+    CHECK(handles->pread(mount,file,68326u,actual,sizeof(actual),&transferred)==IFS_FS_OK&&transferred==10u);
     CHECK(!memcmp(actual,"HFS Plus. ",10));
     CHECK(handles->close(mount,file)==IFS_FS_OK);
     CHECK(core->unmount(mount)==IFS_FS_OK);
