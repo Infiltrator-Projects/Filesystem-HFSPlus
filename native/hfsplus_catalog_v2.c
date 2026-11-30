@@ -227,8 +227,9 @@ static int journal_add_span(HfsPlusCatalogV2 *v,uint64_t target,uint64_t pos,uin
 {
     if(v->journal_count==v->journal_capacity){
         uint32_t cap=v->journal_capacity?v->journal_capacity*2u:64u;
-        if(cap<v->journal_capacity||cap>SIZE_MAX/sizeof(HfsPlusJournalSpanV2))return IFS_FS_NO_MEMORY;
-        HfsPlusJournalSpanV2 *a=v->host->allocate(v->host->context,(size_t)cap*sizeof(*a));
+        size_t bytes=(size_t)cap*sizeof(HfsPlusJournalSpanV2);
+        if(cap<v->journal_capacity||bytes/sizeof(HfsPlusJournalSpanV2)!=cap)return IFS_FS_NO_MEMORY;
+        HfsPlusJournalSpanV2 *a=v->host->allocate(v->host->context,bytes);
         if(!a)return IFS_FS_NO_MEMORY;
         if(v->journal_count)memcpy(a,v->journal_spans,(size_t)v->journal_count*sizeof(*a));
         if(v->journal_spans)v->host->release(v->host->context,v->journal_spans);
