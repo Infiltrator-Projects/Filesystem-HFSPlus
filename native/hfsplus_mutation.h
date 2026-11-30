@@ -382,6 +382,8 @@ static int hp_tree_stage(HpTxn *x,HpTree *t,HpFork *f,HpRecords *records,int cat
         }
         hp_free(x,node);if(rc)return rc;
     }
+    /* Freed B-tree nodes must contain zeroes, not stale records. */
+    for(uint32_t i=used;i<total;++i){int rc=hp_fstage(x,f,(uint64_t)i*t->size,NULL,t->size);if(rc)return rc;}
     return IFS_FS_OK;
 }
 static int hp_rebuild(HpTxn *x)
