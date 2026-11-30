@@ -31,6 +31,26 @@ static void u64(unsigned offset,uint64_t n)
     u32(offset,(uint32_t)(n>>32));
     u32(offset+4u,(uint32_t)n);
 }
+static void le32(unsigned n,uint32_t v)
+{for(unsigned i=0;i<4;++i)media[n+i]=(unsigned char)(v>>(8u*i));}
+static void le64(unsigned n,uint64_t v)
+{le32(n,(uint32_t)v);le32(n+4u,(uint32_t)(v>>32));}
+static void journal_fixture_header(unsigned at,int little,uint64_t start,uint64_t end)
+{
+    memset(media+at,0,512u);
+    if(little){
+        le32(at,0x4a4e4c78u);le32(at+4u,0x12345678u);
+        le64(at+8u,start);le64(at+16u,end);le64(at+24u,8192u);
+        le32(at+32u,4096u);le32(at+40u,512u);
+    }else{
+        u32(at,0x4a4e4c78u);u32(at+4u,0x12345678u);
+        u64(at+8u,start);u64(at+16u,end);u64(at+24u,8192u);
+        u32(at+32u,4096u);u32(at+40u,512u);
+    }
+    uint32_t sum=0;
+    for(unsigned i=0;i<44;++i)sum=(sum<<8)^(sum+media[at+i]);
+    if(little)le32(at+36u,~sum);else u32(at+36u,~sum);
+}
 static void mark_block(unsigned block)
 {
     media[4096u+(block>>3u)]|=(unsigned char)(0x80u>>(block&7u));
@@ -288,6 +308,49 @@ int main(void) {
     u32(1024u+48u,70u);u32(1024u+44u,UINT32_MAX);
     CHECK(core->probe(&host,&variant)==IFS_FS_CORRUPT);
     u32(1024u+44u,150u);
+    /* Native journal files occupy real allocation blocks and catalogue
+     * records. A clean header does not override a nonempty journal. */
+    const unsigned tree=2u*4096u,jib=70u*4096u,journal=71u*4096u;
+    u64(1024u+272u,3072u);u32(tree+20u,6u);u32(tree+28u,5u);u32(tree+36u,6u);
+    u32(tree+1536u,4u);
+    for(unsigned i=0;i<2;++i){
+        unsigned leaf=tree+2048u+512u*i;
+        const char *name=i?".journal_info_block":".journal";
+        unsigned value=leaf+14u+8u+2u*(unsigned)strlen(name);
+        u32(leaf,i?0u:5u);u32(leaf+4u,3u+i);
+        media[leaf+8u]=0xff;media[leaf+9u]=1;u16(leaf+10u,1u);
+        catalog_record(leaf+14u,2u,name,20u+i,0,i?70u:71u,"");
+        u64(value+88u,i?4096u:8192u);
+        u32(value+100u,i?1u:2u);u32(value+108u,i?1u:2u);
+        u16(leaf+510u,14u);u16(leaf+508u,(uint16_t)(value+248u-leaf));
+    }
+    u32(1024u+4u,0x2100u);u32(1024u+12u,70u);
+    u32(jib,1u);u64(jib+36u,journal);u64(jib+44u,8192u);
+    journal_fixture_header(journal,0,512u,512u);
+    CHECK(core->mount(&host,&volume,&info)==IFS_FS_OK);
+    {
+        char name[64];IfsFsEntryV2 e={.structure_bytes=sizeof(e),.name=name,.name_capacity=sizeof(name)};
+        CHECK(core->stat(volume,"/.journal",&e)==IFS_FS_NOT_FOUND);
+        CHECK(core->stat(volume,"/.journal_info_block",&e)==IFS_FS_NOT_FOUND);
+        CHECK(core->directory_entry(volume,"/",2u,&e)==IFS_FS_END);
+        CHECK(core->stat(volume,"/kernel.img",&e)==IFS_FS_OK);
+    }
+    CHECK(core->unmount(volume)==IFS_FS_OK);
+    journal_fixture_header(journal,1,512u,512u);
+    CHECK(core->mount(&host,&volume,&info)==IFS_FS_OK);
+    CHECK(core->unmount(volume)==IFS_FS_OK);
+    media[journal+36u]^=1u;
+    CHECK(core->mount(&host,&volume,&info)==IFS_FS_CORRUPT && !volume);
+    journal_fixture_header(journal,0,512u,5120u);
+    CHECK(core->mount(&host,&volume,&info)==IFS_FS_UNSUPPORTED && !volume);
+    journal_fixture_header(journal,0,512u,512u);
+    u32(jib,2u);
+    CHECK(core->mount(&host,&volume,&info)==IFS_FS_UNSUPPORTED && !volume);
+    u32(jib,5u); /* needs initialization: no journal transaction exists */
+    memset(media+journal,0,512u);
+    CHECK(core->mount(&host,&volume,&info)==IFS_FS_OK);
+    CHECK(core->unmount(volume)==IFS_FS_OK);
+    u32(1024u+4u,0);u32(1024u+12u,0);
     fail_read=1;CHECK(core->probe(&host,&variant)==IFS_FS_IO_ERROR);
     fail_read=0;host.read_at=NULL;
     CHECK(core->probe(&host,&variant)==IFS_FS_INVALID);

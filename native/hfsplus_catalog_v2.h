@@ -18,8 +18,9 @@ typedef struct {
 typedef struct {
     const IfsFsHostRuntimeV2 *host;
     uint32_t block_bytes, blocks, node_bytes, node_count, leaf_head;
-    uint32_t variant;
-    uint8_t case_sensitive;
+    uint32_t variant,journal_info_block;
+    uint64_t journal_offset,journal_size;
+    uint8_t case_sensitive,journalled;
     HfsPlusForkV2 catalog, bitmap_fork,overflow;
     uint8_t *bitmap;
     uint32_t bitmap_bytes;

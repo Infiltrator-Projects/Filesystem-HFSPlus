@@ -166,6 +166,63 @@ static int validate_extent_allocation(const HfsPlusCatalogV2 *v,const HfsPlusFor
     if(all)v->host->release(v->host->context,all);
     return rc;
 }
+/* Apple TN1150: the journal header is native-endian and has an
+ * independent checksum. A clean volume flag alone is insufficient. */
+static uint32_t journal_u32(const uint8_t *p,int little)
+{return little?((uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24)):rd32(p);}
+static uint64_t journal_u64(const uint8_t *p,int little)
+{return little?((uint64_t)journal_u32(p+4,1)<<32)|journal_u32(p,1):rd64(p);}
+static uint32_t journal_checksum_v2(const uint8_t *p,uint32_t n,uint32_t field)
+{
+    uint32_t sum=0;
+    for(uint32_t i=0;i<n;++i){
+        uint8_t b=i>=field&&i-field<4u?0:p[i];
+        sum=(sum<<8)^(sum+b);
+    }
+    return ~sum;
+}
+static int journal_validate_clean(HfsPlusCatalogV2 *v,const uint8_t *vh)
+{
+    if(!(rd32(vh+4)&(1u<<13)))return IFS_FS_OK;
+    const uint64_t fs_bytes=(uint64_t)v->blocks*v->block_bytes;
+    uint32_t jib=rd32(vh+12);
+    if(jib>=v->blocks||fs_bytes<2048u)return IFS_FS_CORRUPT;
+    uint64_t info=(uint64_t)jib*v->block_bytes;
+    if(info<1536u||info+v->block_bytes>fs_bytes-1024u||
+       !(v->bitmap[jib>>3]&(uint8_t)(0x80u>>(jib&7u))))return IFS_FS_CORRUPT;
+    uint8_t raw[44],jinfo[52];
+    int rc=read_bytes(v->host,info,jinfo,sizeof(jinfo));if(rc)return rc;
+    uint32_t flags=rd32(jinfo);
+    if((flags&~7u)||!(flags&1u)||(flags&2u))return IFS_FS_UNSUPPORTED;
+    uint64_t at=rd64(jinfo+36),size=rd64(jinfo+44);
+    if(at<1536u||at%v->block_bytes||size<1024u||at>fs_bytes-1024u||
+       size>fs_bytes-1024u-at||size%512u)return IFS_FS_CORRUPT;
+    uint64_t first=at/v->block_bytes,last=(at+size-1u)/v->block_bytes;
+    if(jib>=first&&jib<=last)return IFS_FS_CORRUPT;
+    for(uint64_t b=first;b<=last;++b){
+        if(v->host->cancelled&&v->host->cancelled(v->host->context))return IFS_FS_BUSY;
+        if(!(v->bitmap[b>>3]&(uint8_t)(0x80u>>(b&7u))))return IFS_FS_CORRUPT;
+    }
+    if(!(flags&4u)){
+        rc=read_bytes(v->host,at,raw,sizeof(raw));if(rc)return rc;
+        int little=journal_u32(raw+4,1)==0x12345678u;
+        if(!little&&rd32(raw+4)!=0x12345678u)return IFS_FS_CORRUPT;
+        uint32_t magic=journal_u32(raw,little),header=journal_u32(raw+40,little),
+                 list=journal_u32(raw+32,little);
+        uint64_t start=journal_u64(raw+8,little),end=journal_u64(raw+16,little);
+        if(magic!=0x4a4e4c78u&&magic!=0x4a484452u)return IFS_FS_CORRUPT;
+        if(journal_u64(raw+24,little)!=size||header<512u||header>65536u||
+           (header&(header-1u))||header>=size||size%header||
+           list<32u||list>size-header||list%header||
+           start<header||start>=size||end<header||end>=size||
+           start%header||end%header)return IFS_FS_CORRUPT;
+        if(magic==0x4a4e4c78u&&journal_checksum_v2(raw,sizeof(raw),36)!=journal_u32(raw+36,little))
+            return IFS_FS_CORRUPT;
+        if(start!=end)return IFS_FS_UNSUPPORTED; /* replay not yet implemented */
+    }
+    v->journalled=1;v->journal_info_block=jib;v->journal_offset=at;v->journal_size=size;
+    return IFS_FS_OK;
+}
 void hfsplus_catalog_close_v2(HfsPlusCatalogV2 *v)
 {
     if(!v)return;
@@ -220,6 +277,7 @@ int hfsplus_catalog_open_v2(const IfsFsHostRuntimeV2 *host,HfsPlusCatalogV2 *v)
     for(uint32_t i=0;i<v->blocks;++i)
         if(!(v->bitmap[i>>3u]&(uint8_t)(0x80u>>(i&7u))))++counted_free;
     if(counted_free!=free_blocks){rc=IFS_FS_CORRUPT;goto fail;}
+    rc=journal_validate_clean(v,vh);if(rc)goto fail;
     rc=fork_read_raw(v,&v->catalog,0,head,sizeof(head));
     if(rc!=IFS_FS_OK)goto fail;
     if(head[8]!=1u || rd16(head+10u)<1u) {
@@ -388,6 +446,28 @@ static int is_private_metadata_directory(const HfsPlusEntry *e)
             return 0;
     return 1;
 }
+/* Journal storage is native internal metadata, not a normal stream.
+ * Hide only the root entries describing the authenticated JIB and journal
+ * ranges; a mismatching record is corruption rather than a hidden file. */
+static int journal_record(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e)
+{
+    if(!v->journalled||e->parent!=HFSPLUS_ROOT_CNID||e->type!=IFS_FS_ENTRY_FILE)return 0;
+    static const char journal[]=".journal",info[]=".journal_info_block";
+    const char *name=NULL;
+    if(e->utf16_length==sizeof(journal)-1u)name=journal;
+    else if(e->utf16_length==sizeof(info)-1u)name=info;
+    if(!name)return 0;
+    for(uint32_t i=0;i<e->utf16_length;++i)
+        if(rd16(e->utf16+2u*i)!=(uint8_t)name[i])return 0;
+    uint64_t offset=name==journal?v->journal_offset:(uint64_t)v->journal_info_block*v->block_bytes;
+    uint64_t size=name==journal?v->journal_size:v->block_bytes;
+    uint64_t blocks=size/v->block_bytes+(size%v->block_bytes!=0);
+    if(e->fork.extents[0].start!=offset/v->block_bytes||
+       e->fork.extents[0].count!=blocks||e->fork.total_blocks!=blocks||
+       e->fork.length!=size||e->resource.total_blocks)return -1;
+    for(unsigned i=1;i<8;++i)if(e->fork.extents[i].start||e->fork.extents[i].count)return -1;
+    return 1;
+}
 typedef struct {
     uint32_t parent,wanted,count,cnid;
     const char *name;
@@ -444,7 +524,9 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
                 }
                 continue;
             }
-            if(!scan->private_dir&&is_private_metadata_directory(&record))
+            int internal=journal_record(v,&record);
+            if(internal<0){rc=IFS_FS_CORRUPT;goto done;}
+            if(internal||(!scan->private_dir&&is_private_metadata_directory(&record)))
                 continue;
             int eq=matches(v,&record,scan);
             if(eq<0){rc=eq==-2?IFS_FS_CORRUPT:IFS_FS_UNSUPPORTED;goto done;}
