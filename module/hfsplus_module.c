@@ -807,6 +807,11 @@ static int metadata_symlink(void *volume,const char *path,const char *target)
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
     return rc?rc:namespace_mutation(slot,hfsplus_catalog_symlink_v2(&slot->catalog,path,target));
 }
+static int metadata_hardlink(void *volume,const char *existing,const char *new_path)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    return rc?rc:namespace_mutation(slot,hfsplus_catalog_hardlink_v2(&slot->catalog,existing,new_path));
+}
 static int metadata_get_xattr(void *volume,const char *path,const char *name,void *data,uint32_t cap,uint32_t *bytes)
 {
     if(!bytes)return IFS_FS_INVALID;
@@ -829,12 +834,12 @@ static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
              IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES|IFS_FS_META_READLINK
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES|IFS_FS_META_SYMLINK|IFS_FS_META_GET_XATTR|IFS_FS_META_SET_XATTR
+             |IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES|IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_GET_XATTR|IFS_FS_META_SET_XATTR
 #endif
     },
     .get=metadata_get,.readlink=metadata_readlink
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.set=metadata_set,.symlink=metadata_symlink,.get_xattr=metadata_get_xattr,.set_xattr=metadata_set_xattr
+    ,.set=metadata_set,.symlink=metadata_symlink,.hardlink=metadata_hardlink,.get_xattr=metadata_get_xattr,.set_xattr=metadata_set_xattr
 #endif
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD

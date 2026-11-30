@@ -324,6 +324,24 @@ int main(int argc,char **argv)
     CHECK(map->verify(mount,plan)==IFS_FS_OK);
     map->release_plan(mount,plan);
     CHECK(core->create(mount,"/target/case",IFS_FS_ENTRY_FILE)==(variant==5u?IFS_FS_OK:IFS_FS_EXISTS));
+    CHECK(meta->hardlink);
+    CHECK(core->create(mount,"/shared",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->write(mount,"/shared",0,"shared",6)==IFS_FS_OK);
+    CHECK(meta->set_xattr(mount,"/shared","user.shared","same",4,0)==IFS_FS_OK);
+    CHECK(handles->open(mount,"/shared",IFS_FS_OPEN_READ|IFS_FS_OPEN_WRITE,&file)==IFS_FS_OK);
+    CHECK(meta->hardlink(mount,"/shared","/target/alias")==IFS_FS_OK);
+    CHECK(handles->pread(mount,file,0,actual,6,&transferred)==IFS_FS_OK && transferred==6 && !memcmp(actual,"shared",6));
+    CHECK(handles->close(mount,file)==IFS_FS_OK);
+    CHECK(meta->hardlink(mount,"/target/alias","/alias2")==IFS_FS_OK);
+    CHECK(meta->hardlink(mount,"/shared","/alias2")==IFS_FS_EXISTS);
+    CHECK(core->write(mount,"/alias2",0,"SHARED",6)==IFS_FS_OK);
+    CHECK(core->read(mount,"/shared",0,actual,6)==IFS_FS_OK && !memcmp(actual,"SHARED",6));
+    CHECK(meta->get_xattr(mount,"/alias2","user.shared",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK && attr_bytes==4 && !memcmp(actual,"same",4));
+    CHECK(core->rename(mount,"/shared","/alias2")==IFS_FS_OK);
+    CHECK(core->remove(mount,"/shared")==IFS_FS_OK);
+    CHECK(core->remove(mount,"/alias2")==IFS_FS_OK);
+    CHECK(core->read(mount,"/target/alias",0,actual,6)==IFS_FS_OK && !memcmp(actual,"SHARED",6));
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK && !errors);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);
     CHECK(core->read(mount,"/target/moved/f001",0,actual,3)==IFS_FS_OK && !memcmp(actual,"new",3));
@@ -332,6 +350,8 @@ int main(int argc,char **argv)
     CHECK(meta->readlink(mount,"/target/moved/link",link_target,sizeof(link_target),&link_bytes)==IFS_FS_OK &&
           link_bytes==10 && !strcmp(link_target,"../missing"));
     CHECK(meta->symlink(mount,"/denied","/target")==IFS_FS_ACCESS);
+    CHECK(core->read(mount,"/target/alias",0,actual,6)==IFS_FS_OK && !memcmp(actual,"SHARED",6));
+    CHECK(meta->hardlink(mount,"/target/alias","/denied-alias")==IFS_FS_ACCESS);
     CHECK(handles->open(mount,"/target/moved/handle",IFS_FS_OPEN_WRITE,&file)==IFS_FS_ACCESS && !file);
     CHECK(handles->open(mount,"/target/moved/handle",IFS_FS_OPEN_READ,&file)==IFS_FS_OK);
     CHECK(handles->pread(mount,file,0,actual,sizeof(actual),&transferred)==IFS_FS_OK && transferred==3 && !memcmp(actual,"han",3));

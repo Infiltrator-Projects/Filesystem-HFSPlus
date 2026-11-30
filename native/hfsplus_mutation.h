@@ -231,6 +231,66 @@ done:hp_free(x,node);return rc;
 static uint32_t hp_id(HpRec *r){uint8_t *d=hp_value(r);return rd16(d)<=2?rd32(d+8):0;}
 static HpRec *hp_byid(HpTxn *x,uint32_t id)
 {for(uint32_t i=0;i<x->cat.n;++i)if(hp_id(&x->cat.r[i])==id)return &x->cat.r[i];return NULL;}
+/* Regular-file aliases use the native private directory and shared inode.
+ * Never interpret a stub as an independent allocated file. */
+static int hp_stub(HpRec *r)
+{
+    uint8_t *d=hp_value(r);
+    return rd16(d)==2&&rd32(d+48)==0x686c6e6bu&&rd32(d+52)==0x6866732bu;
+}
+static unsigned hp_private_key(uint8_t name[510])
+{
+    static const char suffix[]="HFS+ Private Data";
+    memset(name,0,8);
+    for(unsigned i=0;i<sizeof(suffix)-1;++i)hp16(name+8+2*i,(uint8_t)suffix[i]);
+    return 4u+sizeof(suffix)-1u;
+}
+static int hp_private_record(HpRec *r)
+{
+    uint8_t key[510];unsigned n=hp_private_key(key);
+    return rd32(r->raw+2)==2&&rd16(hp_value(r))==1&&rd16(r->raw+6)==n&&!memcmp(r->raw+8,key,2*n);
+}
+static HpRec *hp_private_folder(HpTxn *x)
+{
+    for(uint32_t i=0;i<x->cat.n;++i)if(hp_private_record(&x->cat.r[i]))return &x->cat.r[i];
+    return NULL;
+}
+static HpRec *hp_inode_record(HpTxn *x,uint32_t parent,uint32_t ref)
+{
+    char name[16];unsigned n=hp_link_name(ref,name);
+    for(uint32_t i=0;i<x->cat.n;++i){
+        HpRec *r=&x->cat.r[i];
+        if(rd32(r->raw+2)!=parent||rd16(r->raw+6)!=n||!hp_id(r))continue;
+        unsigned j=0;while(j<n&&rd16(r->raw+8+2*j)==(uint8_t)name[j])++j;
+        if(j==n)return r;
+    }
+    return NULL;
+}
+static int hp_resolve(HpTxn *x,HpRec **r)
+{
+    if(!hp_stub(*r))return IFS_FS_OK;
+    uint8_t *d=hp_value(*r);HpRec *folder=hp_private_folder(x),*root=hp_byid(x,2);
+    if(!folder||!root||!rd32(d+44)||
+       (rd32(d+12)!=rd32(hp_value(folder)+12)&&rd32(d+12)!=rd32(hp_value(root)+12)))return IFS_FS_CORRUPT;
+    HpRec *b=hp_inode_record(x,hp_id(folder),rd32(d+44));
+    if(!b||hp_stub(b)||rd16(hp_value(b))!=2||
+       (rd16(hp_value(b)+42)&0170000u)!=0100000u||!rd32(hp_value(b)+44))return IFS_FS_CORRUPT;
+    *r=b;return IFS_FS_OK;
+}
+static int hp_validate_links(HpTxn *x)
+{
+    for(uint32_t i=0;i<x->cat.n;++i){
+        HpRec *r=&x->cat.r[i];if(!hp_stub(r))continue;
+        HpRec *b=r;int rc=hp_resolve(x,&b);if(rc)return rc;
+        uint32_t refs=0,ref=rd32(hp_value(r)+44);
+        for(uint32_t j=0;j<x->cat.n;++j)
+            if(hp_stub(&x->cat.r[j])&&rd32(hp_value(&x->cat.r[j])+44)==ref)++refs;
+        if(refs!=rd32(hp_value(b)+44))return IFS_FS_CORRUPT;
+        for(uint32_t j=0;j<x->attrs.n;++j)
+            if(rd32(x->attrs.r[j].raw+4)==hp_id(r))return IFS_FS_CORRUPT;
+    }
+    return IFS_FS_OK;
+}
 /* Attribute keys are binary Unicode, ordered by CNID, name and start
  * block. Unlike catalogue path components, attribute names are not
  * slash/colon translated. Inline records carry a 32-bit length. */
@@ -464,11 +524,8 @@ static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
     for(unsigned i=0;i<5;++i){rc=hp_getfork(x,ids[i],0,x->vh+112+80*i,fs[i]);if(rc)return rc;rc=hp_claim(x,fs[i]);if(rc)return rc;}
     rc=hp_loadtree(x,&x->ef,&x->ext,&x->et,0);if(rc)return rc;
     rc=hp_loadtree(x,&x->cf,&x->cat,&x->ct,1);if(rc)return rc;
-    /* Writable support must not treat hardlink stubs as independent files. */
-    for(uint32_t i=0;i<x->cat.n;++i){uint8_t *d=hp_value(&x->cat.r[i]);
-        if(rd16(d)==2&&rd32(d+48)==0x686c6e6bu&&rd32(d+52)==0x6866732bu)return IFS_FS_UNSUPPORTED;
-    }
     rc=hp_attr_load(x);if(rc)return rc;
+    rc=hp_validate_links(x);if(rc)return rc;
     for(uint32_t i=0;i<x->cat.n;++i){
         uint8_t *d=hp_value(&x->cat.r[i]);if(rd16(d)!=2)continue;
         for(unsigned k=0;k<2;++k){
@@ -685,7 +742,7 @@ static uint32_t hp_makekey(uint8_t *p,uint32_t parent,const uint8_t *name,uint16
 static HpRec *hp_find(HpTxn *x,uint32_t parent,const uint8_t *name,uint16_t n)
 {
     for(uint32_t i=0;i<x->cat.n;++i){HpRec *r=&x->cat.r[i];
-        if(rd32(r->raw+2)==parent&&rd16(hp_value(r))<=2&&
+        if(!hp_private_record(r)&&rd32(r->raw+2)==parent&&rd16(hp_value(r))<=2&&
            !hp_name_compare(r->raw+8,rd16(r->raw+6),name,n,x->v->case_sensitive))return r;}
     return NULL;
 }
@@ -739,9 +796,102 @@ static int hp_create(HpTxn *x,const char *path,uint32_t type)
     rc=hp_insert(x,&x->cat,&rec,1);if(!rc)rc=hp_thread(x,id,parent,name,n,dir);
     if(!rc){hp32(x->vh+64,id+1u);rc=hp_counts(x);}return rc;
 }
+static void hp_delete_cnid(HpTxn *x,uint32_t id)
+{
+    for(uint32_t i=0;i<x->cat.n;){
+        HpRec *a=&x->cat.r[i];
+        if(hp_id(a)==id||(!rd16(a->raw+6)&&rd32(a->raw+2)==id))hp_delete(&x->cat,i);
+        else ++i;
+    }
+}
+static int hp_new_cnid(HpTxn *x,uint32_t *id)
+{
+    *id=rd32(x->vh+64);
+    if(*id<16u||*id==UINT32_MAX||hp_byid(x,*id))return IFS_FS_NO_SPACE;
+    hp32(x->vh+64,*id+1u);return IFS_FS_OK;
+}
+static int hp_create_private(HpTxn *x,uint32_t *id)
+{
+    HpRec *folder=hp_private_folder(x);
+    if(folder){*id=hp_id(folder);return IFS_FS_OK;}
+    int rc=hp_new_cnid(x,id);if(rc)return rc;
+    uint8_t name[510];unsigned n=hp_private_key(name);
+    HpRec rec={0};uint32_t key=hp_makekey(rec.raw,2,name,(uint16_t)n);rec.len=key+88;
+    uint8_t *d=hp_value(&rec);
+    hp16(d,1);if(x->v->variant==5u)hp16(d+2,16);
+    hp32(d+8,*id);uint32_t now=hp_now(x);
+    for(unsigned i=12;i<=24;i+=4)hp32(d+i,now);
+    hp16(d+42,0040700u);hp16(d+56,0x5000u);
+    rc=hp_insert(x,&x->cat,&rec,1);
+    if(!rc)rc=hp_thread(x,*id,2,name,(uint16_t)n,1);
+    return rc;
+}
+static int hp_create_stub(HpTxn *x,uint32_t parent,const uint8_t *name,uint16_t n,uint32_t ref,uint32_t date)
+{
+    uint32_t id;int rc=hp_new_cnid(x,&id);if(rc)return rc;
+    HpRec rec={0};uint32_t key=hp_makekey(rec.raw,parent,name,n);rec.len=key+248;
+    uint8_t *d=hp_value(&rec);hp16(d,2);hp16(d+2,2);hp32(d+8,id);
+    hp32(d+12,date);hp32(d+44,ref);
+    hp32(d+48,0x686c6e6bu);hp32(d+52,0x6866732bu);hp16(d+56,0x0100u);
+    rc=hp_insert(x,&x->cat,&rec,1);
+    if(!rc)rc=hp_thread(x,id,parent,name,n,0);
+    return rc;
+}
+static int hp_hardlink(HpTxn *x,const char *existing,const char *new_path)
+{
+    uint8_t oldname[510],name[510];uint32_t oldparent,parent;uint16_t oldn,n;
+    HpRec *src,*dst;int rc=hp_path(x,existing,0,&oldparent,oldname,&oldn,&src);if(rc)return rc;
+    uint32_t id=hp_id(src),ref=hp_stub(src)?rd32(hp_value(src)+44):0;
+    HpRec *b=src;rc=hp_resolve(x,&b);if(rc)return rc;
+    uint8_t *d=hp_value(b);
+    if(rd16(d)!=2||(rd16(d+42)&0170000u)!=0100000u)return IFS_FS_UNSUPPORTED;
+    if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
+    rc=hp_path(x,new_path,1,&parent,name,&n,&dst);if(rc)return rc;if(dst)return IFS_FS_EXISTS;
+    uint32_t hidden;rc=hp_create_private(x,&hidden);if(rc)return rc;
+    HpRec *folder=hp_byid(x,hidden);if(!folder)return IFS_FS_CORRUPT;
+    uint32_t date=rd32(hp_value(folder)+12);
+    src=hp_byid(x,id);if(!src)return IFS_FS_CORRUPT;
+    if(ref){
+        b=src;rc=hp_resolve(x,&b);if(rc)return rc;
+        d=hp_value(b);uint32_t count=rd32(d+44);
+        if(count==UINT32_MAX)return IFS_FS_NO_SPACE;
+        hp32(d+44,count+1);hp32(d+20,hp_now(x));
+    }else{
+        ref=id&0x3fffffffu;if(!ref)ref=1;
+        uint32_t start=ref;
+        while(hp_inode_record(x,hidden,ref)){
+            ref=ref==0x3fffffffu?1u:ref+1u;
+            if(ref==start)return IFS_FS_NO_SPACE;
+        }
+        char ascii[16];unsigned units=hp_link_name(ref,ascii);uint8_t inode_name[32];
+        for(unsigned i=0;i<units;++i)hp16(inode_name+2*i,(uint8_t)ascii[i]);
+        HpRec rec={0};uint32_t key=hp_makekey(rec.raw,hidden,inode_name,(uint16_t)units);rec.len=key+248;
+        memcpy(hp_value(&rec),hp_value(src),248);
+        hp16(hp_value(&rec)+2,rd16(hp_value(&rec)+2)|2u);
+        hp32(hp_value(&rec)+44,2);hp32(hp_value(&rec)+20,hp_now(x));
+        /* Keep the original CNID (fork and attribute ownership). */
+        hp_delete_cnid(x,id);
+        rc=hp_insert(x,&x->cat,&rec,1);
+        if(!rc)rc=hp_thread(x,id,hidden,inode_name,(uint16_t)units,0);
+        if(!rc)rc=hp_create_stub(x,oldparent,oldname,oldn,ref,date);
+        if(rc)return rc;
+    }
+    rc=hp_create_stub(x,parent,name,n,ref,date);
+    if(!rc)rc=hp_counts(x);
+    if(!rc)rc=hp_validate_links(x);
+    return rc;
+}
 static int hp_erase(HpTxn *x,uint32_t id)
 {
     HpRec *r=hp_byid(x,id);if(!r||id==2)return IFS_FS_INVALID;
+    if(hp_stub(r)){
+        HpRec *b=r;int rc=hp_resolve(x,&b);if(rc)return rc;
+        uint8_t *d=hp_value(b);uint32_t bid=hp_id(b),count=rd32(d+44);
+        if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
+        hp32(d+44,count-1u);hp32(d+20,hp_now(x));
+        hp_delete_cnid(x,id);
+        return count==1u?hp_erase(x,bid):IFS_FS_OK;
+    }
     uint8_t *d=hp_value(r);unsigned type=rd16(d),flags=rd16(d+2);
     if((flags&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
     if(type==1){for(uint32_t i=0;i<x->cat.n;++i)if(rd32(x->cat.r[i].raw+2)==id&&hp_id(&x->cat.r[i]))return IFS_FS_ACCESS;}
@@ -767,9 +917,11 @@ static int hp_rename(HpTxn *x,const char *from,const char *to)
     uint8_t name[510],oldname[510];uint32_t parent,oldparent;uint16_t n,oldn;HpRec *src,*dst;
     int rc=hp_path(x,from,0,&oldparent,oldname,&oldn,&src);if(rc)return rc;
     uint32_t id=hp_id(src);int dir=rd16(hp_value(src))==1;
-    if((rd16(hp_value(src)+2)&1u)||(hp_value(src)[40]&2u)||(hp_value(src)[41]&2u))return IFS_FS_ACCESS;
+    HpRec *backing=src;rc=hp_resolve(x,&backing);if(rc)return rc;
+    if((rd16(hp_value(backing)+2)&1u)||(hp_value(backing)[40]&2u)||(hp_value(backing)[41]&2u))return IFS_FS_ACCESS;
     rc=hp_path(x,to,1,&parent,name,&n,&dst);if(rc)return rc;
     if(dir){uint32_t p=parent;for(uint32_t i=0;p!=2;++i){if(p==id)return IFS_FS_INVALID;HpRec *a=hp_byid(x,p);if(!a||i>=x->cat.n)return IFS_FS_CORRUPT;p=rd32(a->raw+2);}}
+    if(dst&&hp_id(dst)!=id){HpRec *other=dst;rc=hp_resolve(x,&other);if(rc)return rc;if(hp_id(other)==hp_id(backing))return IFS_FS_OK;}
     if(dst&&hp_id(dst)!=id){if(dir!=(rd16(hp_value(dst))==1))return IFS_FS_INVALID;rc=hp_erase(x,hp_id(dst));if(rc)return rc;}
     src=hp_byid(x,id);if(!src)return IFS_FS_CORRUPT;
     HpRec rec={0};uint32_t key=hp_makekey(rec.raw,parent,name,n);rec.len=key+(dir?88u:248u);
@@ -801,6 +953,7 @@ static int hp_data_rec(HpTxn *x,HpRec *r,unsigned resource,uint64_t offset,const
 }
 static int hp_data(HpTxn *x,const char *path,unsigned resource,uint64_t offset,const void *data,uint32_t bytes,int trunc)
 {uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;int rc=hp_path(x,path,0,&parent,name,&n,&r);if(rc)return rc;
+    rc=hp_resolve(x,&r);if(rc)return rc;
     if((rd16(hp_value(r)+42)&0170000u)==0120000u)return IFS_FS_INVALID;
     return hp_data_rec(x,r,resource,offset,data,bytes,trunc);}
 /* Native HFS+ timestamps are unsigned seconds since 1904-01-01.
@@ -821,6 +974,7 @@ static int hp_metadata(HpTxn *x,const char *path,const IfsFsMetadataV2 *m)
     else rc=hp_path(x,path,0,&parent,name,&n,&r);
     if(rc)return rc;
     if(!r)return IFS_FS_CORRUPT;
+    rc=hp_resolve(x,&r);if(rc)return rc;
     uint8_t *d=hp_value(r);uint16_t type=rd16(d);
     if(type!=1&&type!=2)return IFS_FS_CORRUPT;
     if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
@@ -895,6 +1049,7 @@ static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,u
         else if(op==7)rc=hp_metadata(x,path,data);
         else if(op==8)rc=hp_label(x,path);
         else if(op==9)rc=hp_symlink(x,path,other);
+        else if(op==10)rc=hp_hardlink(x,path,other);
         else rc=IFS_FS_INVALID;
         if(!rc)rc=hp_commit(x);
     }
@@ -930,6 +1085,9 @@ int hfsplus_catalog_set_label_v2(HfsPlusCatalogV2 *v,const char *label)
 
 int hfsplus_catalog_symlink_v2(HfsPlusCatalogV2 *v,const char *path,const char *target)
 {return hp_operation(v,path,target,9,0,NULL,0);}
+
+int hfsplus_catalog_hardlink_v2(HfsPlusCatalogV2 *v,const char *existing,const char *new_path)
+{return hp_operation(v,existing,new_path,10,0,NULL,0);}
 
 /* Verify the actual native CNID graph, not a reconstructed directory
  * listing. File threads are optional only when their flag is clear;
@@ -1140,6 +1298,7 @@ int hfsplus_catalog_plan_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t policy
     if(!rc&&!(path[0]=='/'&&!path[1])){
         uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;
         rc=hp_path(x,path,0,&parent,name,&n,&r);
+        if(!rc)rc=hp_resolve(x,&r);
         if(!rc&&rd16(hp_value(r))!=2)rc=IFS_FS_INVALID;
         if(!rc)selected=hp_id(r);
     }
@@ -1279,7 +1438,8 @@ static int hp_attr_object(HpTxn *x,const char *path,HpRec **out)
         *out=hp_byid(x,2);return *out?IFS_FS_OK:IFS_FS_CORRUPT;
     }
     uint8_t name[510];uint32_t parent;uint16_t n;
-    return hp_path(x,path,0,&parent,name,&n,out);
+    int rc=hp_path(x,path,0,&parent,name,&n,out);
+    return rc?rc:hp_resolve(x,out);
 }
 static int hp_attr_copy(const void *value,uint32_t len,void *data,uint32_t cap,uint32_t *bytes)
 {
