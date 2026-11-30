@@ -131,8 +131,7 @@ static int mount_volume(const IfsFsHostRuntimeV2 *host,void **volume,
     if(writable)return IFS_FS_ACCESS;
 #else
     if(writable && (!(host->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
-                   !(host->capabilities&IFS_FS_HOST_DURABLE) ||
-                   host->volume_bytes<32u*1024u*1024u))return IFS_FS_ACCESS;
+                   !(host->capabilities&IFS_FS_HOST_DURABLE)))return IFS_FS_ACCESS;
 #endif
     int rc=examine(host,&variant,&measured);
     if (rc!=IFS_FS_OK) return rc;
@@ -266,42 +265,36 @@ static const IfsFsDefragOpsV2 defrag_ops={
     .map=map_file
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-static int create_file(void *volume,const char *path,uint32_t type)
+static int refresh_mutation(HfsPlusSession *slot,int rc)
 {
-    HfsPlusSession *slot;
-    int rc=acquire_mount(volume,&slot);
-    if(rc!=IFS_FS_OK)return rc;
-    return release_mount(slot,hfsplus_catalog_create_v2(&slot->catalog,path,type));
-}
-static int append_file(void *volume,const char *path,uint64_t pos,
-                       const void *data,uint32_t length)
-{
-    HfsPlusSession *slot;
-    int rc=acquire_mount(volume,&slot);
-    if(rc!=IFS_FS_OK)return rc;
-    rc=hfsplus_catalog_append_v2(&slot->catalog,path,pos,data,length);
-    if(rc==IFS_FS_OK) {
-        uint8_t header[512];
-        rc=ifs_fs_host_read_bytes_v2(&slot->host,1024u,header,sizeof(header));
-        if(rc==IFS_FS_OK)
-            slot->info.free_bytes=(uint64_t)be32(header+48u)*slot->info.block_bytes;
-        else slot->catalog.mutation_fault=1u;
-    }
+    if(!rc){uint8_t header[512];rc=ifs_fs_host_read_bytes_v2(&slot->host,1024u,header,sizeof(header));
+        if(!rc)slot->info.free_bytes=(uint64_t)be32(header+48u)*slot->info.block_bytes;
+        else slot->catalog.mutation_fault=1u;}
     return release_mount(slot,rc);
 }
+static int create_file(void *volume,const char *path,uint32_t type)
+{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_create_v2(&slot->catalog,path,type));}
+static int append_file(void *volume,const char *path,uint64_t pos,const void *data,uint32_t length)
+{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_append_v2(&slot->catalog,path,pos,data,length));}
+static int truncate_file(void *volume,const char *path,uint64_t length)
+{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_truncate_v2(&slot->catalog,path,length));}
+static int remove_file(void *volume,const char *path)
+{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_remove_v2(&slot->catalog,path));}
+static int rename_file(void *volume,const char *from,const char *to)
+{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_rename_v2(&slot->catalog,from,to));}
 #endif
 static const IfsFsCoreOpsV2 core={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsCoreOpsV2),
              IFS_FS_GROUP_CORE,0u,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|
              IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE
+             |IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE|IFS_FS_CORE_TRUNCATE|IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME
 #endif
     },
     .probe=probe,.mount=mount_volume,.unmount=unmount_volume,
     .stat=stat_path,.directory_entry=list_path,.read=read_path
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.create=create_file,.write=append_file
+    ,.create=create_file,.write=append_file,.truncate=truncate_file,.remove=remove_file,.rename=rename_file
 #endif
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
