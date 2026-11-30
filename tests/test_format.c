@@ -558,6 +558,8 @@ int main(int argc,char **argv)
     CHECK(core->create(mount,"/stored",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(mount,"/lzfork",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(mount,"/rawfrk",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->create(mount,"/fseone",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->create(mount,"/fsetwo",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(mount,"/ordinary",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->write(mount,"/ordinary",0,"safe",4)==IFS_FS_OK);
     const uint8_t compressed[]={0x66,0x70,0x6d,0x63,3,0,0,0,0xf0,0x0a,0,0,0,0,0,0,
@@ -600,6 +602,10 @@ int main(int argc,char **argv)
     memcpy(apple_fork+8,"\xcc""plain",6);
     CHECK(streams->write(mount,"/rawfrk",resource,0,apple_fork,14,&stream_bytes)==IFS_FS_OK);
     CHECK(meta->set_xattr(mount,"/rawfrk","com.apple.decmpft",apple_attr,16,0)==IFS_FS_OK);
+    const uint8_t fse_v1[]={102,112,109,99,11,0,0,0,8,0,0,0,0,0,0,0,98,118,120,49,8,0,0,0,10,0,0,0,4,0,0,0,2,0,0,0,1,0,0,0,9,0,0,0,252,255,255,255,0,0,0,2,0,0,0,2,250,255,255,255,0,0,0,0,128,0,0,0,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,0,128,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,98,118,120,36};
+    const uint8_t fse_v2[]={102,112,109,99,11,0,0,0,8,0,0,0,0,0,0,0,98,118,120,50,8,0,0,0,4,0,16,0,0,2,0,48,0,0,8,0,128,9,0,16,131,0,0,0,0,0,0,8,60,10,0,0,0,0,0,60,10,0,0,0,0,143,198,163,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,60,122,143,30,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,98,118,120,36};
+    CHECK(meta->set_xattr(mount,"/fseone","com.apple.decmpft",fse_v1,sizeof(fse_v1),0)==IFS_FS_OK);
+    CHECK(meta->set_xattr(mount,"/fsetwo","com.apple.decmpft",fse_v2,sizeof(fse_v2),0)==IFS_FS_OK);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(pread(cm.fd,vh,512,1024)==512);
     uint64_t attr_at=((uint64_t)vh[368]<<24|(uint64_t)vh[369]<<16|(uint64_t)vh[370]<<8|vh[371])*4096u;
@@ -624,15 +630,15 @@ int main(int argc,char **argv)
     for(uint32_t i=0;i<records;++i){
         uint32_t at=(uint32_t)cn[8192-2*(i+1)]<<8|cn[8193-2*(i+1)];
         if(cn[at+6]||cn[at+7]!=6u)continue;
-        static const char *const packed_names[]={"packed","forked","lzvned","stored","lzfork","rawfrk"};
-        for(unsigned j=0;j<6;++j){
+        static const char *const packed_names[]={"packed","forked","lzvned","stored","lzfork","rawfrk","fseone","fsetwo"};
+        for(unsigned j=0;j<8;++j){
             unsigned equal=1;
             for(unsigned k=0;k<6;++k)
                 if(cn[at+8+2*k]||cn[at+9+2*k]!=(uint8_t)packed_names[j][k])equal=0;
             if(equal){uint32_t key=2u+((uint32_t)cn[at]<<8|cn[at+1]);cn[at+key+41]|=0x20u;++found;break;}
         }
     }
-    CHECK(found==6u);
+    CHECK(found==8u);
     CHECK(pwrite(cm.fd,cn,sizeof(cn),(off_t)(cat_at+8192u))==sizeof(cn));
     CHECK(fsync(cm.fd)==0);
     CHECK(core->mount(&cr,&mount,&info)==IFS_FS_OK);
@@ -642,6 +648,8 @@ int main(int argc,char **argv)
     CHECK(core->read(mount,"/lzfork",2,actual,8)==IFS_FS_OK&&!memcmp(actual,"CDABCDAB",8));
     CHECK(core->read(mount,"/stored",0,actual,5)==IFS_FS_OK&&!memcmp(actual,"plain",5));
     CHECK(core->read(mount,"/rawfrk",0,actual,5)==IFS_FS_OK&&!memcmp(actual,"plain",5));
+    CHECK(core->read(mount,"/fseone",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"AAAABBBB",8));
+    CHECK(core->read(mount,"/fsetwo",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"AAAABBBB",8));
     CHECK(core->read(mount,"/ordinary",0,actual,4)==IFS_FS_OK&&!memcmp(actual,"safe",4));
     CHECK(core->read(mount,"/packed",0,actual,2800)==IFS_FS_OK);
     for(unsigned k=0;k<100;++k)CHECK(!memcmp(actual+28*k,"Native compressed HFS Plus. ",28));
@@ -659,6 +667,8 @@ int main(int argc,char **argv)
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ch,&mount,&info)==IFS_FS_OK);
     CHECK(meta->set_xattr(mount,"/packed","user.keep","keep",4,0)==IFS_FS_OK);
+    CHECK(core->write(mount,"/fsetwo",3,"xy",2)==IFS_FS_OK);
+    CHECK(core->read(mount,"/fsetwo",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"AAAxyBBB",8));
     CHECK(core->write(mount,"/lzvned",4,"xy",2)==IFS_FS_OK);
     CHECK(core->read(mount,"/lzvned",0,actual,12)==IFS_FS_OK&&!memcmp(actual,"ABCDxyCDABCD",12));
     CHECK(core->truncate(mount,"/lzfork",8)==IFS_FS_OK);

@@ -1008,7 +1008,7 @@ static int hp_decmpfs_offsets(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,ui
         uint32_t at=journal_u32(word,1),end=journal_u32(word+4,1);
         if(at<table||end<=at||(uint64_t)end>f->length||end-at>65536u+1024u){rc=IFS_FS_CORRUPT;break;}
         rc=fork_read_raw(v,f,at,packed,end-at);if(rc)break;
-        rc=hp_apple_chunk(type,packed,end-at,decoded,size);if(rc)break;
+        rc=hp_apple_chunk(v->host,type,packed,end-at,decoded,size);if(rc)break;
         uint32_t within=(uint32_t)(offset-chunk_start),take=size-within;
         if(take>n)take=n;
         memcpy(out,decoded+within,take);out+=take;offset+=take;n-=take;
@@ -1065,7 +1065,7 @@ static int hp_decmpfs(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
                         uint8_t *decoded=v->host->allocate(v->host->context,logical?(size_t)logical:1u);
                         if(!decoded)rc=IFS_FS_NO_MEMORY;
                         else{
-                            rc=hp_apple_chunk(type,data,payload,decoded,(uint32_t)logical);
+                            rc=hp_apple_chunk(v->host,type,data,payload,decoded,(uint32_t)logical);
                             if(!rc&&n)memcpy(dst,decoded+(size_t)offset,n);
                             v->host->release(v->host->context,decoded);
                         }
