@@ -15,7 +15,8 @@ typedef struct {
     HfsPlusCatalogV2 *v;const IfsFsHostRuntimeV2 *h;
     uint32_t unit,blocks,mapbytes,sector;
     uint64_t alt;
-    uint8_t vh[512],old[512],oldalt[512],*map,*owned;
+    uint8_t vh[512],old[512],oldalt[512],*map,*owned,*reserve_map;
+    unsigned verify_patches;
     HpRecords cat,ext;
     HpFork cf,ef,bf,af,sf;
     HpTree ct,et;
@@ -69,6 +70,8 @@ static void hp_delete(HpRecords *v,uint32_t i){memmove(v->r+i,v->r+i+1,(size_t)(
 static int hp_bit(const uint8_t *p,uint32_t n){return !!(p[n/8]&(uint8_t)(0x80u>>(n&7u)));}
 static void hp_set(uint8_t *p,uint32_t n,int value)
 {uint8_t mask=(uint8_t)(0x80u>>(n&7u));if(value)p[n/8]|=mask;else p[n/8]&=(uint8_t)~mask;}
+static int hp_available(const HpTxn *x,uint32_t b)
+{return !hp_bit(x->map,b)&&(!x->reserve_map||!hp_bit(x->reserve_map,b));}
 static void hp_fork_free(HpTxn *x,HpFork *f){hp_free(x,f->e);memset(f,0,sizeof(*f));}
 static int hp_getfork(HpTxn *x,uint32_t id,uint8_t kind,const uint8_t *raw,HpFork *f)
 {
@@ -149,12 +152,12 @@ static int hp_resize(HpTxn *x,HpFork *f,uint32_t wanted,uint32_t max_extents,int
         if(hp_cancel(x))return IFS_FS_BUSY;
         uint32_t b=x->blocks;
         if(f->n){uint32_t end=f->e[f->n-1].start+f->e[f->n-1].count;
-            if(end<x->blocks&&!hp_bit(x->map,end))b=end;}
+            if(end<x->blocks&&hp_available(x,end))b=end;}
         if(b==x->blocks){
             if(f->n>=max_extents)return IFS_FS_NO_SPACE;
             uint32_t start=rd32(x->vh+52);if(start>=x->blocks)start=0;
             for(uint32_t k=0;k<x->blocks;++k){uint32_t z=(uint32_t)(((uint64_t)start+k)%x->blocks);
-                if(!hp_bit(x->map,z)){b=z;break;}}
+                if(hp_available(x,z)){b=z;break;}}
             if(b==x->blocks)return IFS_FS_NO_SPACE;
         }
         if(f->n&&f->e[f->n-1].start+f->e[f->n-1].count==b)++f->e[f->n-1].count;
@@ -291,7 +294,7 @@ static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
 static void hp_tree_free(HpTxn *x,HpTree *t){for(uint32_t i=0;i<t->n;++i)hp_free(x,t->nodes[i].p);hp_free(x,t->nodes);}
 static void hp_dispose(HpTxn *x)
 {
-    hp_free(x,x->map);hp_free(x,x->owned);hp_free(x,x->cat.r);hp_free(x,x->ext.r);
+    hp_free(x,x->map);hp_free(x,x->owned);hp_free(x,x->reserve_map);hp_free(x,x->cat.r);hp_free(x,x->ext.r);
     hp_fork_free(x,&x->bf);hp_fork_free(x,&x->cf);hp_fork_free(x,&x->ef);hp_fork_free(x,&x->af);hp_fork_free(x,&x->sf);
     hp_tree_free(x,&x->ct);hp_tree_free(x,&x->et);
     while(x->head){HpPatch *p=x->head;x->head=p->next;hp_free(x,p);}
@@ -416,6 +419,8 @@ static int hp_commit(HpTxn *x)
     if(!rc)rc=hp_stage(x,x->alt,pending,512);
     if(!rc)rc=hp_stage(x,1024,pending,512);
     if(rc)return rc;
+    uint8_t *verify=NULL;
+    if(x->verify_patches){verify=hp_alloc(x,x->sector);if(!verify)return IFS_FS_NO_MEMORY;}
     uint8_t dirty[512];memcpy(dirty,x->old,512);hp32(dirty+4,(rd32(dirty+4)&~(1u<<8))|(1u<<11));
     rc=hp_write(x,1024,dirty,512);if(!rc)rc=hp_write(x,x->alt,dirty,512);
     if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
@@ -424,6 +429,12 @@ static int hp_commit(HpTxn *x)
         if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}attempted=p;rc=hp_write(x,p->at,p->bytes+x->sector,x->sector);if(rc)break;
     }
     if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
+    if(!rc&&verify)for(HpPatch *p=x->head;p;p=p->next){
+        if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+        rc=hp_read(x,p->at,verify,x->sector);if(rc)break;
+        if(memcmp(verify,p->bytes+x->sector,x->sector)){rc=IFS_FS_IO_ERROR;break;}
+    }
+    hp_free(x,verify);
     if(!rc)rc=hp_write(x,x->alt,x->vh,512);
     if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
     if(!rc)rc=hp_write(x,1024,x->vh,512);
@@ -790,4 +801,235 @@ int hfsplus_catalog_data_id_v2(HfsPlusCatalogV2 *v,uint32_t id,uint64_t at,const
         if(!rc)rc=hp_commit(x);
     }
     hp_dispose(x);h->release(h->context,x);return rc;
+}
+
+/* Native relocation. Plans are mount-bound and tied to the write count.
+ * The selected file forks are packed around immutable metadata, with an
+ * optional 10 percent unallocated tail per fork. All old source data is
+ * read before any writes, including overlap/cycles between selected forks.
+ * This is clean-volume staged rollback, not journal crash recovery. */
+typedef struct {
+    uint32_t id,kind,first,extents,blocks,target,reserve;
+    uint64_t size,digest,layout;
+} HpMove;
+typedef struct {
+    HpMove *moves;
+    uint32_t count,capacity,write_count,unit;
+    uint8_t identity[8];
+    unsigned executed;
+} HpMovePlan;
+static uint64_t hp_hash_bytes(uint64_t h,const uint8_t *p,uint32_t n)
+{
+    for(uint32_t i=0;i<n;++i){h^=p[i];h*=UINT64_C(1099511628211);}
+    return h;
+}
+static uint64_t hp_layout_digest(const HpFork *f)
+{
+    uint64_t h=UINT64_C(14695981039346656037);
+    for(uint32_t i=0;i<f->n;++i){
+        uint8_t raw[8];hp32(raw,f->e[i].start);hp32(raw+4,f->e[i].count);
+        h=hp_hash_bytes(h,raw,8);
+    }
+    return h;
+}
+static int hp_fork_digest(HpTxn *x,HpFork *f,uint64_t *digest)
+{
+    uint64_t size=(uint64_t)f->blocks*x->unit,h=UINT64_C(14695981039346656037);
+    uint8_t *data=hp_alloc(x,65536u);if(!data)return IFS_FS_NO_MEMORY;
+    int rc=IFS_FS_OK;
+    for(uint64_t pos=0;pos<size;){
+        if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+        uint32_t n=size-pos>65536u?65536u:(uint32_t)(size-pos);
+        rc=hp_fread(x,f,pos,data,n);if(rc)break;
+        h=hp_hash_bytes(h,data,n);pos+=n;
+    }
+    hp_free(x,data);if(!rc)*digest=h;
+    return rc;
+}
+static int hp_move_fork(HpTxn *x,const HpMove *m,HpFork *f,uint8_t **raw)
+{
+    HpRec *r=hp_byid(x,m->id);
+    if(!r||rd16(hp_value(r))!=2)return IFS_FS_CORRUPT;
+    *raw=hp_value(r)+(m->kind?168u:88u);
+    return hp_getfork(x,m->id,(uint8_t)m->kind,*raw,f);
+}
+static int hp_move_same(HpTxn *x,const HpMove *m,HpFork *f,int after)
+{
+    if(f->size!=m->size||f->blocks!=m->blocks)return IFS_FS_CORRUPT;
+    if(after){
+        if(f->n!=1u||f->e[0].start!=m->target||f->e[0].count!=m->blocks)return IFS_FS_CORRUPT;
+    }else if(f->n!=m->extents||hp_layout_digest(f)!=m->layout)return IFS_FS_CORRUPT;
+    uint64_t digest=0;int rc=hp_fork_digest(x,f,&digest);
+    if(!rc&&digest!=m->digest)rc=IFS_FS_CORRUPT;
+    return rc;
+}
+static void hp_unclaim_fork(HpTxn *x,const HpFork *f)
+{
+    for(uint32_t i=0;i<f->n;++i)
+        for(uint32_t j=0;j<f->e[i].count;++j)hp_set(x->map,f->e[i].start+j,0);
+}
+static int hp_find_run(HpTxn *x,uint32_t cursor,uint32_t wanted,uint32_t *target)
+{
+    uint32_t run=0,start=0;
+    for(uint32_t b=cursor;b<x->blocks;++b){
+        if((b&4095u)==0u&&hp_cancel(x))return IFS_FS_BUSY;
+        if(!hp_available(x,b)){run=0;continue;}
+        if(!run)start=b;
+        if(++run==wanted){*target=start;return IFS_FS_OK;}
+    }
+    return IFS_FS_NO_SPACE;
+}
+static int hp_relocation_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
+{
+    int rc=hp_load(x,v,checking);
+    if(!rc&&(rd32(x->vh+364)||rd32(x->vh+444)))rc=IFS_FS_UNSUPPORTED;
+    if(!rc)rc=hp_check_namespace(x);
+    return rc;
+}
+void hfsplus_catalog_release_plan_v2(HfsPlusCatalogV2 *v,void *plan)
+{
+    if(!v||!v->host||!plan)return;
+    HpMovePlan *p=plan;const IfsFsHostRuntimeV2 *h=v->host;
+    if(p->moves)h->release(h->context,p->moves);
+    h->release(h->context,p);
+}
+int hfsplus_catalog_plan_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t policy,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;
+    if(!v||!v->host||!path||(policy!=0u&&policy!=10u))return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
+    memset(x,0,sizeof(*x));int rc=hp_relocation_load(x,v,0);
+    HpMovePlan *p=NULL;
+    if(!rc){p=hp_alloc(x,sizeof(*p));if(!p)rc=IFS_FS_NO_MEMORY;else memset(p,0,sizeof(*p));}
+    uint32_t selected=0;
+    if(!rc&&!(path[0]=='/'&&!path[1])){
+        uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;
+        rc=hp_path(x,path,0,&parent,name,&n,&r);
+        if(!rc&&rd16(hp_value(r))!=2)rc=IFS_FS_INVALID;
+        if(!rc)selected=hp_id(r);
+    }
+    if(!rc){
+        p->write_count=rd32(x->vh+68);p->unit=x->unit;
+        memcpy(p->identity,x->vh+104,8);
+        for(uint32_t i=0;i<x->cat.n&&!rc;++i){
+            HpRec *r=&x->cat.r[i];uint8_t *d=hp_value(r);uint32_t id=hp_id(r);
+            if(rd16(d)!=2||(selected&&id!=selected))continue;
+            for(unsigned k=0;k<2&&!rc;++k){
+                HpFork f={0};rc=hp_getfork(x,id,k?255u:0u,d+(k?168u:88u),&f);
+                if(!rc&&f.blocks){
+                    HpMove m={.id=id,.kind=k?255u:0u,.first=f.e[0].start,.extents=f.n,
+                              .blocks=f.blocks,.size=f.size,.layout=hp_layout_digest(&f)};
+                    m.reserve=policy?f.blocks/10u+(f.blocks%10u!=0u):0u;
+                    rc=hp_fork_digest(x,&f,&m.digest);
+                    if(!rc&&p->count==UINT32_MAX)rc=IFS_FS_NO_SPACE;
+                    if(!rc)rc=hp_reserve(x,(void**)&p->moves,&p->capacity,p->count+1u,sizeof(m));
+                    if(!rc){
+                        uint32_t j=p->count++;
+                        while(j&&p->moves[j-1u].first>m.first){p->moves[j]=p->moves[j-1u];--j;}
+                        p->moves[j]=m;hp_unclaim_fork(x,&f);
+                    }
+                }
+                hp_fork_free(x,&f);
+            }
+        }
+        uint32_t cursor=0;
+        for(uint32_t i=0;i<p->count&&!rc;++i){
+            HpMove *m=&p->moves[i];
+            if(m->blocks>x->blocks||m->reserve>x->blocks-m->blocks){rc=IFS_FS_NO_SPACE;break;}
+            uint32_t want=m->blocks+m->reserve;
+            rc=hp_find_run(x,cursor,want,&m->target);
+            if(!rc){
+                for(uint32_t j=0;j<want;++j)hp_set(x->map,m->target+j,1);
+                cursor=m->target+want;
+            }
+        }
+    }
+    if(!rc){*out=p;p=NULL;}
+    if(p)hfsplus_catalog_release_plan_v2(v,p);
+    hp_dispose(x);h->release(h->context,x);return rc;
+}
+int hfsplus_catalog_execute_v2(HfsPlusCatalogV2 *v,void *plan,uint64_t *moved)
+{
+    if(!moved)return IFS_FS_INVALID;
+    *moved=0;
+    HpMovePlan *p=plan;
+    if(!v||!v->host||!p||p->executed)return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
+    memset(x,0,sizeof(*x));int rc=hp_relocation_load(x,v,0);
+    if(!rc&&(p->unit!=x->unit||memcmp(p->identity,x->vh+104,8)||p->write_count!=rd32(x->vh+68)))rc=IFS_FS_BUSY;
+    if(!rc){
+        x->reserve_map=hp_alloc(x,x->mapbytes);
+        if(!x->reserve_map)rc=IFS_FS_NO_MEMORY;else memset(x->reserve_map,0,x->mapbytes);
+    }
+    for(uint32_t i=0;!rc&&i<p->count;++i){
+        HpMove *m=&p->moves[i];HpFork f={0};uint8_t *raw=NULL;
+        rc=hp_move_fork(x,m,&f,&raw);if(!rc)rc=hp_move_same(x,m,&f,0);
+        if(!rc)hp_unclaim_fork(x,&f);
+        hp_fork_free(x,&f);
+    }
+    for(uint32_t i=0;!rc&&i<p->count;++i){
+        HpMove *m=&p->moves[i];
+        if(m->target>=x->blocks||m->blocks>x->blocks-m->target||
+           m->reserve>x->blocks-m->target-m->blocks){rc=IFS_FS_CORRUPT;break;}
+        for(uint32_t j=0;j<m->blocks+m->reserve;++j){
+            uint32_t b=m->target+j;
+            if(!hp_available(x,b)){rc=IFS_FS_CORRUPT;break;}
+            hp_set(j<m->blocks?x->map:x->reserve_map,b,1);
+        }
+    }
+    uint64_t copied=0;
+    uint8_t *data=NULL;
+    if(!rc&&p->count){data=hp_alloc(x,65536u);if(!data)rc=IFS_FS_NO_MEMORY;}
+    for(uint32_t i=0;!rc&&i<p->count;++i){
+        HpMove *m=&p->moves[i];
+        if(m->extents==1u&&m->first==m->target)continue;
+        HpFork f={0};uint8_t *raw=NULL;rc=hp_move_fork(x,m,&f,&raw);
+        uint64_t size=(uint64_t)m->blocks*x->unit;
+        for(uint64_t pos=0;!rc&&pos<size;){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+            uint32_t n=size-pos>65536u?65536u:(uint32_t)(size-pos);
+            rc=hp_fread(x,&f,pos,data,n);
+            if(!rc)rc=hp_stage(x,(uint64_t)m->target*x->unit+pos,data,n);
+            pos+=n;
+        }
+        if(!rc){
+            f.e[0]=(HfsPlusExtentV2){m->target,m->blocks};f.n=1;
+            rc=hp_putfork(x,m->id,(uint8_t)m->kind,raw,&f);
+            if(!rc)copied+=size;
+        }
+        hp_fork_free(x,&f);
+    }
+    hp_free(x,data);
+    if(!rc&&copied){
+        x->verify_patches=1u;
+        rc=hp_commit(x);
+        if(!rc)p->write_count=rd32(x->vh+68);
+    }
+    if(!rc){p->executed=1;*moved=copied;}
+    hp_dispose(x);h->release(h->context,x);return rc;
+}
+int hfsplus_catalog_verify_v2(HfsPlusCatalogV2 *v,void *plan)
+{
+    HpMovePlan *p=plan;
+    if(!v||!v->host||!p||!p->executed)return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HfsPlusCatalogV2 fresh={0};int rc=hfsplus_catalog_open_v2(h,&fresh);
+    if(rc)return rc;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));
+    if(!x){hfsplus_catalog_close_v2(&fresh);return IFS_FS_NO_MEMORY;}
+    memset(x,0,sizeof(*x));rc=hp_relocation_load(x,&fresh,1);
+    if(!rc&&(p->unit!=x->unit||p->write_count!=rd32(x->vh+68)||memcmp(p->identity,x->vh+104,8)))rc=IFS_FS_BUSY;
+    for(uint32_t i=0;!rc&&i<p->count;++i){
+        HpMove *m=&p->moves[i];HpFork f={0};uint8_t *raw=NULL;
+        rc=hp_move_fork(x,m,&f,&raw);
+        if(!rc)rc=hp_move_same(x,m,&f,1);
+        if(!rc)for(uint32_t j=0;j<m->reserve;++j)
+            if(hp_bit(x->map,m->target+m->blocks+j)){rc=IFS_FS_CORRUPT;break;}
+        hp_fork_free(x,&f);
+    }
+    hp_dispose(x);h->release(h->context,x);hfsplus_catalog_close_v2(&fresh);
+    return rc;
 }

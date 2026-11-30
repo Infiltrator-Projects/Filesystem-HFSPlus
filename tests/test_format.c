@@ -217,6 +217,15 @@ int main(int argc,char **argv)
     }
     IfsFsExtentV2 many[32]={{0}};uint32_t many_count=0;
     CHECK(map->map(mount,"/nested/child/f000",0,many,32,&many_count)==IFS_FS_OK && many_count>8u);
+    CHECK(map->plan&&map->execute&&map->verify&&map->release_plan);
+    void *plan=NULL;uint64_t moved=0;
+    CHECK(map->plan(mount,"/nested/child/f000",10,&plan)==IFS_FS_OK && plan);
+    CHECK(map->verify(mount,plan)==IFS_FS_INVALID);
+    CHECK(map->execute(mount,plan,&moved)==IFS_FS_OK && moved>=12u*4096u);
+    CHECK(map->verify(mount,plan)==IFS_FS_OK);
+    CHECK(map->map(mount,"/nested/child/f000",0,many,32,&many_count)==IFS_FS_OK && many_count==1u);
+    map->release_plan(mount,plan);
+    CHECK(map->execute(mount,plan,&moved)==IFS_FS_INVALID && !moved);
     CHECK(core->remove(mount,"/nested/child")!=IFS_FS_OK);
     CHECK(core->rename(mount,"/nested","/nested/child/cycle")!=IFS_FS_OK);
     CHECK(core->rename(mount,"/nested/child","/target/moved")==IFS_FS_OK);
@@ -267,6 +276,14 @@ int main(int argc,char **argv)
     CHECK(core->create(mount,"/target/Case",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(handles->next_dir(mount,cursor,&entry)==IFS_FS_BUSY);
     CHECK(handles->close_dir(mount,cursor)==IFS_FS_OK);
+    CHECK(map->plan(mount,"/",0,&plan)==IFS_FS_OK);
+    CHECK(core->create(mount,"/stale-plan",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(map->execute(mount,plan,&moved)==IFS_FS_BUSY && !moved);
+    map->release_plan(mount,plan);
+    CHECK(map->plan(mount,"/",0,&plan)==IFS_FS_OK);
+    CHECK(map->execute(mount,plan,&moved)==IFS_FS_OK);
+    CHECK(map->verify(mount,plan)==IFS_FS_OK);
+    map->release_plan(mount,plan);
     CHECK(core->create(mount,"/target/case",IFS_FS_ENTRY_FILE)==(variant==5u?IFS_FS_OK:IFS_FS_EXISTS));
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);

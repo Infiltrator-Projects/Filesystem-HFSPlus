@@ -84,6 +84,8 @@ typedef struct {
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     HpHandle handles[HFSPLUS_MAX_HANDLES];
     uint64_t namespace_epoch;
+    uintptr_t plan_token;
+    void *relocation_plan;
 #endif
 } HfsPlusSession;
 static HfsPlusSession sessions[HFSPLUS_MAX_SESSIONS];
@@ -204,6 +206,7 @@ static int unmount_volume(void *volume)
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i)
         if(slot->handles[i].token)return release_mount(slot,IFS_FS_BUSY);
+    if(slot->relocation_plan)return release_mount(slot,IFS_FS_BUSY);
     slot->namespace_epoch=0;
 #endif
     hfsplus_catalog_close_v2(&slot->catalog);
@@ -276,10 +279,63 @@ static const IfsFsAllocationOpsV2 allocation_ops={
              IFS_FS_GROUP_ALLOCATION,0u,IFS_FS_ALLOCATION_MAP},
     .map=map_allocation
 };
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+static int plan_relocation(void *volume,const char *path,uint32_t policy,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if(slot->relocation_plan)return release_mount(slot,IFS_FS_BUSY);
+    lock_registry();
+    if(token_sequence==UINTPTR_MAX){unlock_registry();return release_mount(slot,IFS_FS_BUSY);}
+    uintptr_t token=++token_sequence;unlock_registry();
+    rc=hfsplus_catalog_plan_v2(&slot->catalog,path,policy,&slot->relocation_plan);
+    if(!rc){slot->plan_token=token;*out=(void *)token;}
+    return release_mount(slot,rc);
+}
+static int execute_relocation(void *volume,void *plan,uint64_t *moved)
+{
+    if(!moved)return IFS_FS_INVALID;
+    *moved=0;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if(!plan||slot->plan_token!=(uintptr_t)plan||!slot->relocation_plan)
+        return release_mount(slot,IFS_FS_INVALID);
+    rc=hfsplus_catalog_execute_v2(&slot->catalog,slot->relocation_plan,moved);
+    if(!rc){
+        uint8_t header[512];rc=ifs_fs_host_read_bytes_v2(&slot->host,1024u,header,sizeof(header));
+        if(!rc)slot->info.free_bytes=(uint64_t)be32(header+48u)*slot->info.block_bytes;
+        else slot->catalog.mutation_fault=1u;
+    }
+    return release_mount(slot,rc);
+}
+static int verify_relocation(void *volume,void *plan)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if(!plan||slot->plan_token!=(uintptr_t)plan||!slot->relocation_plan)
+        return release_mount(slot,IFS_FS_INVALID);
+    return release_mount(slot,hfsplus_catalog_verify_v2(&slot->catalog,slot->relocation_plan));
+}
+static void release_relocation(void *volume,void *plan)
+{
+    HfsPlusSession *slot;if(acquire_mount(volume,&slot))return;
+    if(plan&&slot->plan_token==(uintptr_t)plan&&slot->relocation_plan){
+        hfsplus_catalog_release_plan_v2(&slot->catalog,slot->relocation_plan);
+        slot->relocation_plan=NULL;slot->plan_token=0;
+    }
+    (void)release_mount(slot,IFS_FS_OK);
+}
+#endif
 static const IfsFsDefragOpsV2 defrag_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsDefragOpsV2),
-             IFS_FS_GROUP_DEFRAG,0u,IFS_FS_DEFRAG_MAP},
+             IFS_FS_GROUP_DEFRAG,0u,IFS_FS_DEFRAG_MAP
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+             |IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|IFS_FS_DEFRAG_VERIFY
+#endif
+    },
     .map=map_file
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+    ,.plan=plan_relocation,.execute=execute_relocation,.verify=verify_relocation,.release_plan=release_relocation
+#endif
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
 static int refresh_locked(HfsPlusSession *slot,int rc)
