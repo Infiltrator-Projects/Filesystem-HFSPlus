@@ -762,21 +762,21 @@ static void format_tree(uint8_t *p,int catalog,uint32_t variant)
     store16(p+size-6u,248u);
     store16(p+size-8u,size-8u);
 }
-static uint32_t format_key(uint8_t *p,uint32_t parent,const char *name,uint32_t n)
+static uint32_t format_key(uint8_t *p,uint32_t parent,const uint8_t *name,uint32_t n)
 {
     store16(p,6u+2u*n);store32(p+2,parent);store16(p+6,n);
-    for(uint32_t i=0u;i<n;++i)store16(p+8u+2u*i,(unsigned char)name[i]);
+    if(n)memcpy(p+8,name,2u*n);
     return 8u+2u*n;
 }
 static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,
-                       const char *label,uint32_t flags)
+                       const uint8_t *label,uint32_t n,uint32_t flags)
 {
     const uint32_t blocks=(uint32_t)(h->volume_bytes/FORMAT_BLOCK);
     const uint32_t bitmap_blocks=(blocks+FORMAT_BLOCK*8u-1u)/(FORMAT_BLOCK*8u);
     const uint32_t extents=1u+bitmap_blocks,catalog=extents+1u;
     const uint32_t next=catalog+4u;
     const uint32_t used=next+1u;
-    uint32_t n=(uint32_t)strlen(label),now=2082844800u;
+    uint32_t now=2082844800u;
     if(h->realtime_ns) {
         uint64_t t=h->realtime_ns(h->context)/1000000000ull;
         if(t<=UINT32_MAX-2082844800u)now+=(uint32_t)t;
@@ -825,9 +825,9 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     store16(value+42,0040755u);
     at=(uint32_t)(value-block)+88u;
     store16(block+FORMAT_CAT_NODE-4u,at);
-    value=block+at+format_key(block+at,2u,"",0u);
+    value=block+at+format_key(block+at,2u,NULL,0u);
     store16(value,3u);store32(value+4,1u);store16(value+8,n);
-    for(uint32_t i=0u;i<n;++i)store16(value+10u+2u*i,(unsigned char)label[i]);
+    memcpy(value+10u,label,2u*n);
     at=(uint32_t)(value-block)+10u+2u*n;
     store16(block+FORMAT_CAT_NODE-6u,at);
     rc=format_write(h,(uint64_t)(catalog+2u)*FORMAT_BLOCK,block,sizeof(block));
@@ -882,11 +882,9 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        h->volume_bytes/FORMAT_BLOCK<FORMAT_MIN_BLOCKS ||
        h->volume_bytes/FORMAT_BLOCK>FORMAT_MAX_BLOCKS)return IFS_FS_UNSUPPORTED;
     if(!label || !*label)label="Untitled";
-    size_t n=strlen(label);
-    if(n>63u)return IFS_FS_INVALID;
-    for(size_t i=0;i<n;++i)
-        if((unsigned char)label[i]<32u || (unsigned char)label[i]>126u ||
-           label[i]==':' || label[i]=='/')return IFS_FS_INVALID;
+    uint8_t encoded[510];uint16_t units=0;
+    int name_rc=hfsplus_catalog_encode_label_v2(label,encoded,&units);
+    if(name_rc)return name_rc;
     lock_registry();
     if(formatting){unlock_registry();return IFS_FS_BUSY;}
     for(unsigned i=0u;i<HFSPLUS_MAX_SESSIONS;++i)
@@ -894,7 +892,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
             unlock_registry();return IFS_FS_BUSY;
         }
     formatting=1u;unlock_registry();
-    const int rc=format_impl(h,variant,label,flags);
+    const int rc=format_impl(h,variant,encoded,units,flags);
     lock_registry();formatting=0u;unlock_registry();
     return rc;
 }
@@ -1035,6 +1033,27 @@ static int sync_volume(void *volume)
     return release_mount(slot,rc);
 }
 #endif
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+static int format_profile(IfsFsFormatProfileV2 *out)
+{
+    if(!out||out->structure_bytes<sizeof(*out))return IFS_FS_INVALID;
+    *out=(IfsFsFormatProfileV2){
+        .structure_bytes=sizeof(*out),
+        .flags=IFS_FS_FORMAT_ACCEPTS_LABEL|IFS_FS_FORMAT_REQUIRE_CHECK,
+        .format_variant=4u,.probe_variant=4u,
+        .exact_block_bytes=FORMAT_BLOCK,.layout=IFS_FS_LAYOUT_MULTI_EXTENT,
+        .minimum_bytes=(uint64_t)FORMAT_MIN_BLOCKS*FORMAT_BLOCK,
+        .recommended_bytes=128ull*1024u*1024u,
+        .maximum_bytes=(uint64_t)FORMAT_MAX_BLOCKS*FORMAT_BLOCK
+    };
+    return IFS_FS_OK;
+}
+static const IfsFsFormatProfileOpsV2 format_profile_ops={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(format_profile_ops),IFS_FS_GROUP_FORMAT_PROFILE,0u,
+             IFS_FS_FORMAT_PROFILE_DEFAULT},
+    .get_default=format_profile
+};
+#endif
 static const IfsFsVolumeOpsV2 volume_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsVolumeOpsV2),
              IFS_FS_GROUP_VOLUME,0u,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET
@@ -1059,6 +1078,7 @@ static const IfsFsGroupHeaderV2 *query(
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     if(id==IFS_FS_GROUP_STREAMS)return &streams_ops.header;
     if(id==IFS_FS_GROUP_HANDLES)return &handles_ops.header;
+    if(id==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.header;
 #endif
     return NULL;
 }
@@ -1078,7 +1098,7 @@ static const IfsFsModuleApiV2 descriptor={
                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-                |IFS_FS_GROUP_BIT(IFS_FS_GROUP_STREAMS)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)
+                |IFS_FS_GROUP_BIT(IFS_FS_GROUP_STREAMS)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
 #endif
                 ,
     .query_group=query

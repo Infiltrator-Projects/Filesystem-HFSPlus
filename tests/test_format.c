@@ -94,7 +94,25 @@ int main(int argc,char **argv)
     CHECK(vol->format(&ro,variant,"NativeHFS",0u)==IFS_FS_ACCESS);
     CHECK(vol->format(&h,3u,"NativeHFS",0u)==IFS_FS_UNSUPPORTED);
     CHECK(vol->format(&h,variant,"Invalid:Name",0u)==IFS_FS_INVALID);
+    CHECK(vol->format(&h,variant,"\xc0\x80",0u)==IFS_FS_INVALID);
+    char overlong[257];memset(overlong,'x',256);overlong[256]=0;
+    CHECK(vol->format(&h,variant,overlong,0u)==IFS_FS_NO_SPACE);
     CHECK(!m.writes);
+    const IfsFsFormatProfileOpsV2 *fp=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_FORMAT_PROFILE);
+    IfsFsFormatProfileV2 profile={.structure_bytes=sizeof(profile)};
+    CHECK(fp&&fp->get_default&&fp->get_default(&profile)==IFS_FS_OK);
+    CHECK(ifs_fs_format_profile_v2_valid(&profile)&&profile.exact_block_bytes==4096u&&
+          profile.format_variant==4u&&profile.probe_variant==4u&&
+          profile.minimum_bytes==32ull*1024u*1024u&&
+          profile.maximum_bytes==16ull*1024u*1024u*1024u);
+    CHECK(vol->format(&h,variant,"Caf\xc3\xa9-\xf0\x9f\x8c\x8f",0u)==IFS_FS_OK);
+    void *unicode_mount=NULL;
+    IfsFsVolumeInfoV2 unicode_info={.structure_bytes=sizeof(unicode_info)};
+    char unicode_label[64];uint32_t unicode_bytes=0;
+    CHECK(core->mount(&ro,&unicode_mount,&unicode_info)==IFS_FS_OK);
+    CHECK(vol->label(unicode_mount,unicode_label,sizeof(unicode_label),&unicode_bytes)==IFS_FS_OK&&
+          !strcmp(unicode_label,"Cafe\xcc\x81-\xf0\x9f\x8c\x8f"));
+    CHECK(core->unmount(unicode_mount)==IFS_FS_OK);
     /* Losing access to entropy must leave a pre-existing volume intact. */
     CHECK(vol->format(&h,variant,"NativeHFS",0u)==IFS_FS_OK);
     uint8_t previous[512],after[512];

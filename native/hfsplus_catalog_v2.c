@@ -8,6 +8,23 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+/* Use exactly the same Apple decomposed Unicode encoding for new volume
+ * names as for catalogue mutations and pathname lookup. */
+int hfsplus_catalog_encode_label_v2(const char *label,uint8_t encoded[510],uint16_t *units)
+{
+    if(!label||!encoded||!units)return IFS_FS_INVALID;
+    size_t n=0;
+    while(label[n]){
+        unsigned char c=(unsigned char)label[n];
+        if(n>=1020u)return IFS_FS_NO_SPACE;
+        if(c<32u||c==':'||c=='/')return IFS_FS_INVALID;
+        ++n;
+    }
+    if(!n)return IFS_FS_INVALID;
+    return hp_name_encode(label,n,encoded,units);
+}
+#endif
 #define HFSPLUS_ROOT_CNID 2u
 #define HFSPLUS_FIRSTUSER_CNID 16u
 #define HFSPLUS_MAX_NODE_BYTES 32768u
