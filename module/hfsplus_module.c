@@ -542,12 +542,12 @@ static int open_handle(void *volume,const char *path,uint32_t flags,void **out)
     if((flags&IFS_FS_OPEN_WRITE)&&(slot->host.capabilities&IFS_FS_HOST_READ_ONLY))
         return release_mount(slot,IFS_FS_ACCESS);
     HpHandle *h=reserve_handle(slot);if(!h)return release_mount(slot,IFS_FS_BUSY);
-    uint32_t id=0,type=0;
-    rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
-    if(rc==IFS_FS_NOT_FOUND&&(flags&IFS_FS_OPEN_CREATE)){
-        rc=hfsplus_catalog_create_v2(&slot->catalog,path,IFS_FS_ENTRY_FILE);
+    uint32_t id=0,type=0;char resolved[4096];
+    rc=hfsplus_catalog_resolve_handle_v2(&slot->catalog,path,flags,&id,&type,resolved,sizeof(resolved));
+    if(rc==IFS_FS_NOT_FOUND&&(flags&IFS_FS_OPEN_CREATE)&&resolved[0]){
+        rc=hfsplus_catalog_create_v2(&slot->catalog,resolved,IFS_FS_ENTRY_FILE);
         if(!rc){++slot->namespace_epoch;rc=refresh_locked(slot,0);}
-        if(!rc)rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
+        if(!rc)rc=hfsplus_catalog_identity_v2(&slot->catalog,resolved,&id,&type);
     }else if(!rc&&(flags&IFS_FS_OPEN_CREATE)&&(flags&IFS_FS_OPEN_EXCLUSIVE))rc=IFS_FS_EXISTS;
     if(!rc&&type!=IFS_FS_ENTRY_FILE)
         rc=type==IFS_FS_ENTRY_LINK&&!(flags&IFS_FS_OPEN_NOFOLLOW)?IFS_FS_UNSUPPORTED:IFS_FS_INVALID;
@@ -614,7 +614,8 @@ static int open_directory(void *volume,const char *path,void **out)
     if(!out)return IFS_FS_INVALID;
     *out=NULL;
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
-    uint32_t id,type;rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
+    uint32_t id,type;char resolved[4096];
+    rc=hfsplus_catalog_resolve_handle_v2(&slot->catalog,path,0,&id,&type,resolved,sizeof(resolved));
     if(rc)return release_mount(slot,rc);
     if(type!=IFS_FS_ENTRY_DIRECTORY)return release_mount(slot,IFS_FS_INVALID);
     HpHandle *h=reserve_handle(slot);if(!h)return release_mount(slot,IFS_FS_BUSY);

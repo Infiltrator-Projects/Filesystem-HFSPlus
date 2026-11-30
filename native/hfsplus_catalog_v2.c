@@ -1280,6 +1280,80 @@ int hfsplus_catalog_identity_v2(const HfsPlusCatalogV2 *v,const char *path,uint3
     HfsPlusEntry e;int rc=lookup(v,path,&e);
     if(!rc){*id=e.id;*type=e.type;}return rc;
 }
+/* Resolve the native symlink data fork component by component. Relative
+ * targets start in the containing directory, absolute targets at CNID 2.
+ * Keep the canonical traversed path for CREATE after a dangling link, and
+ * never follow links through an exclusive create or NOFOLLOW. */
+int hfsplus_catalog_resolve_handle_v2(const HfsPlusCatalogV2 *v,const char *path,
+                                       uint32_t flags,uint32_t *id,uint32_t *type,
+                                       char *resolved,uint32_t capacity)
+{
+    enum { LIMIT=4096, DEPTH=64, LINKS=40 };
+    if(!v||!v->host||!path||path[0]!='/'||!id||!type||!resolved||capacity<LIMIT)
+        return IFS_FS_INVALID;
+    *id=*type=0;resolved[0]=0;
+    if(v->mutation_fault)return IFS_FS_IO_ERROR;
+    size_t initial=0;while(path[initial]){if(initial==LIMIT-1)return IFS_FS_NO_SPACE;++initial;}
+    char *work=v->host->allocate(v->host->context,2u*LIMIT);
+    if(!work)return IFS_FS_NO_MEMORY;
+    char *target=work+LIMIT;
+    memcpy(work,path,initial+1);
+    uint32_t parents[DEPTH+1]={2},lengths[DEPTH+1]={1},depth=0,links=0;
+    resolved[0]='/';resolved[1]=0;
+    char *part=work;int rc=IFS_FS_OK,creatable=0;
+    while(1){
+        while(*part=='/')++part;
+        if(!*part){*id=parents[depth];*type=IFS_FS_ENTRY_DIRECTORY;break;}
+        char *end=part;while(*end&&*end!='/')++end;
+        size_t n=(size_t)(end-part);
+        if(n==1&&part[0]=='.'){part=end;continue;}
+        if(n==2&&part[0]=='.'&&part[1]=='.'){
+            if(depth)--depth;
+            resolved[lengths[depth]]=0;part=end;continue;
+        }
+        if(n>1020u){rc=IFS_FS_INVALID;break;}
+        for(size_t i=0;i<n;++i)if((uint8_t)part[i]<32u&&part[i]!='\r'){rc=IFS_FS_INVALID;break;}
+        if(rc)break;
+        uint8_t key[510];uint16_t units;
+        rc=hp_name_encode(part,n,key,&units);if(rc)break;
+        HfsPlusScan scan={.parent=parents[depth],.name=part,.name_bytes=(uint32_t)n};
+        rc=catalog_scan(v,&scan);
+        /* Only a missing final component can be created; do not create
+         * a replacement for a missing intermediate directory. */
+        if(rc&&!(rc==IFS_FS_NOT_FOUND&&!*end&&(flags&IFS_FS_OPEN_CREATE)))break;
+        if(!rc&&scan.result.type==IFS_FS_ENTRY_LINK){
+            if(!*end&&(flags&IFS_FS_OPEN_CREATE)&&(flags&IFS_FS_OPEN_EXCLUSIVE)){rc=IFS_FS_EXISTS;break;}
+            if(flags&IFS_FS_OPEN_NOFOLLOW){rc=IFS_FS_INVALID;break;}
+            if(++links>LINKS){rc=IFS_FS_INVALID;break;}
+            HfsPlusForkV2 *f=&scan.result.fork;
+            if(!f->length||f->length>=LIMIT){rc=IFS_FS_CORRUPT;break;}
+            rc=validate_extent_allocation(v,f);if(rc)break;
+            uint32_t bytes=(uint32_t)f->length;
+            rc=fork_read_raw(v,f,0,target,bytes);if(rc)break;
+            for(uint32_t i=0;i<bytes;++i)if(!target[i]){rc=IFS_FS_CORRUPT;break;}
+            if(rc)break;
+            size_t rest=strlen(end);
+            if(bytes+rest>=LIMIT){rc=IFS_FS_NO_SPACE;break;}
+            memmove(work+bytes,end,rest+1);memcpy(work,target,bytes);
+            if(work[0]=='/'){depth=0;resolved[1]=0;}
+            part=work;continue;
+        }
+        uint32_t len=lengths[depth],sep=depth?1u:0u;
+        if((uint64_t)len+sep+n>=capacity){rc=IFS_FS_NO_SPACE;break;}
+        if(sep)resolved[len++]='/';
+        memcpy(resolved+len,part,n);len+=(uint32_t)n;resolved[len]=0;
+        if(rc==IFS_FS_NOT_FOUND){creatable=1;break;}
+        HfsPlusEntry e=scan.result;
+        rc=resolve_hardlink(v,&e);if(rc)break;
+        if(!*end){*id=e.id;*type=e.type;break;}
+        if(e.type!=IFS_FS_ENTRY_DIRECTORY){rc=IFS_FS_NOT_FOUND;break;}
+        if(depth==DEPTH){rc=IFS_FS_INVALID;break;}
+        ++depth;parents[depth]=e.id;lengths[depth]=len;part=end;
+    }
+    /* A failed intermediate lookup must not supply a create destination. */
+    if(rc&&!creatable)resolved[0]=0;
+    v->host->release(v->host->context,work);return rc;
+}
 int hfsplus_catalog_read_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint64_t off,void *data,uint32_t cap,uint32_t *bytes)
 {
     if(!bytes)return IFS_FS_INVALID;

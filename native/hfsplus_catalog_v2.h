@@ -58,6 +58,7 @@ int hfsplus_catalog_execute_v2(HfsPlusCatalogV2 *,void *,uint64_t *);
 int hfsplus_catalog_verify_v2(HfsPlusCatalogV2 *,void *);
 void hfsplus_catalog_release_plan_v2(HfsPlusCatalogV2 *,void *);
 int hfsplus_catalog_identity_v2(const HfsPlusCatalogV2 *,const char *,uint32_t *,uint32_t *);
+int hfsplus_catalog_resolve_handle_v2(const HfsPlusCatalogV2 *,const char *,uint32_t,uint32_t *,uint32_t *,char *,uint32_t);
 int hfsplus_catalog_read_id_v2(const HfsPlusCatalogV2 *,uint32_t,uint64_t,void *,uint32_t,uint32_t *);
 int hfsplus_catalog_list_id_v2(const HfsPlusCatalogV2 *,uint32_t,uint32_t,IfsFsEntryV2 *);
 int hfsplus_catalog_data_id_v2(HfsPlusCatalogV2 *,uint32_t,uint64_t,const void *,uint32_t,int);
