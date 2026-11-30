@@ -1092,8 +1092,9 @@ int hfsplus_catalog_hardlink_v2(HfsPlusCatalogV2 *v,const char *existing,const c
 /* Verify the actual native CNID graph, not a reconstructed directory
  * listing. File threads are optional only when their flag is clear;
  * folder threads are mandatory. Exact UTF-16 key bytes must match. */
-/* Only redundant counters may be reconciled here. All structural
- * invariants must pass before the transaction is committed. */
+/* Only redundant counters and missing, unambiguous reverse catalogue
+ * threads may be reconciled here. Duplicate identities, conflicting threads,
+ * unreachable parents and cycles remain fatal. */
 static int hp_check_namespace_counts(HpTxn *x,uint64_t *repairs)
 {
     uint32_t files=0,folders=0;
@@ -1115,7 +1116,8 @@ static int hp_check_namespace_counts(HpTxn *x,uint64_t *repairs)
             HpRec *t=&x->cat.r[j];
             if(!hp_id(t)&&rd32(t->raw+2)==id)++threads;
         }
-        if(threads>1||(type==1&&threads!=1)||(type==2&&(rd16(d+2)&2u)&&threads!=1))
+        if(threads>1)return IFS_FS_CORRUPT;
+        if(!threads&&(type==1||(type==2&&(rd16(d+2)&2u)))&&!repairs)
             return IFS_FS_CORRUPT;
         if(id==2){if(parent!=1||type!=1)return IFS_FS_CORRUPT;}
         else{
@@ -1159,6 +1161,32 @@ static int hp_check_namespace_counts(HpTxn *x,uint64_t *repairs)
 }
 static int hp_check_namespace(HpTxn *x)
 {return hp_check_namespace_counts(x,NULL);}
+/* Rebuild only mandatory reverse mappings whose forward record survived
+ * and whose identity and ancestry have already been verified. Insertion
+ * can move the sorted record vector, so copy the key first and restart. */
+static int hp_repair_threads(HpTxn *x,uint64_t *repairs)
+{
+    for(uint32_t i=0;i<x->cat.n;){
+        if(hp_cancel(x))return IFS_FS_BUSY;
+        HpRec *r=&x->cat.r[i];
+        const uint8_t *d=hp_value(r);
+        uint32_t id=hp_id(r);
+        uint16_t type=rd16(d);
+        if(!id||(type!=1&&(type!=2||!(rd16(d+2)&2u)))){++i;continue;}
+        unsigned found=0;
+        for(uint32_t j=0;j<x->cat.n;++j)
+            if(!hp_id(&x->cat.r[j])&&rd32(x->cat.r[j].raw+2)==id){found=1;break;}
+        if(found){++i;continue;}
+        uint8_t name[510];uint16_t n=rd16(r->raw+6);
+        uint32_t parent=rd32(r->raw+2);
+        if(!n||n>255u)return IFS_FS_CORRUPT;
+        memcpy(name,r->raw+8,2u*n);
+        int rc=hp_thread(x,id,parent,name,n,type==1);
+        if(rc)return rc;
+        ++*repairs;i=0;
+    }
+    return hp_check_namespace(x);
+}
 int hfsplus_catalog_repair_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *repairs)
 {
     if(!repairs)return IFS_FS_INVALID;
@@ -1172,6 +1200,7 @@ int hfsplus_catalog_repair_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *repai
     uint64_t count=0;
     if(!rc&&rd32(x->vh+444))rc=IFS_FS_UNSUPPORTED;
     if(!rc)rc=hp_check_namespace_counts(x,&count);
+    if(!rc)rc=hp_repair_threads(x,&count);
     if(!rc&&count){
         x->verify_patches=1;
         rc=hp_commit(x);

@@ -115,6 +115,11 @@ int main(int argc,char **argv)
      * catalogue begins at block 3, node size 8192, record starts at 14,
      * key is 8+2*9 bytes and folder valence is four bytes into its value. */
     CHECK(pwrite(m.fd,bogus,4,3u*4096u+8192u+14u+26u+4u)==4);
+    /* Simulate a lost root reverse thread while preserving the forward
+     * root record and the self-consistent single-record leaf structure. */
+    const unsigned char one_record[4]={0,0,0,1};
+    CHECK(pwrite(m.fd,one_record,4,3u*4096u+20u)==4);
+    CHECK(pwrite(m.fd,one_record+2,2,3u*4096u+8192u+10u)==2);
     CHECK(fsync(m.fd)==0);
     uint64_t repaired=UINT64_MAX,repair_errors=0;
     CHECK(vol->repair);
@@ -124,7 +129,7 @@ int main(int argc,char **argv)
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
     CHECK(vol->repair(mount,1,&repaired)==IFS_FS_INVALID && !repaired);
-    CHECK(vol->repair(mount,0,&repaired)==IFS_FS_OK && repaired==3);
+    CHECK(vol->repair(mount,0,&repaired)==IFS_FS_OK && repaired==4);
     CHECK(vol->check(mount,0,&repair_errors)==IFS_FS_OK && !repair_errors);
     const unsigned repair_writes=m.writes;
     CHECK(vol->repair(mount,0,&repaired)==IFS_FS_OK && !repaired && m.writes==repair_writes);
