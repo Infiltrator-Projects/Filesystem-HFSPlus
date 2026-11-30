@@ -247,7 +247,26 @@ int main(int argc,char **argv)
     CHECK(meta->readlink(mount,"/target/moved/link",link_target,2,&link_bytes)==IFS_FS_NO_SPACE && !link_bytes);
     CHECK(meta->readlink(mount,"/target/moved/link",link_target,sizeof(link_target),&link_bytes)==IFS_FS_OK &&
           link_bytes==10 && !strcmp(link_target,"../missing"));
+    const IfsFsHandlesV2 *handles=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_HANDLES);
+    CHECK(handles&&handles->open&&handles->pread&&handles->pwrite&&handles->resize&&handles->sync);
+    void *file=NULL,*cursor=NULL,*other=NULL;uint32_t transferred=0;
+    CHECK(handles->open(mount,"/target/handle",IFS_FS_OPEN_READ|IFS_FS_OPEN_WRITE|IFS_FS_OPEN_CREATE|IFS_FS_OPEN_EXCLUSIVE,&file)==IFS_FS_OK && file);
+    CHECK(handles->open(mount,"/target/handle",IFS_FS_OPEN_WRITE|IFS_FS_OPEN_CREATE|IFS_FS_OPEN_EXCLUSIVE,&other)==IFS_FS_EXISTS && !other);
+    CHECK(handles->pwrite(mount,file,0,"handle",6,&transferred)==IFS_FS_OK && transferred==6);
+    CHECK(core->rename(mount,"/target/handle","/target/moved/handle")==IFS_FS_OK);
+    CHECK(handles->pread(mount,file,0,actual,sizeof(actual),&transferred)==IFS_FS_OK && transferred==6 && !memcmp(actual,"handle",6));
+    CHECK(handles->pread(mount,file,100,actual,sizeof(actual),&transferred)==IFS_FS_OK && !transferred);
+    CHECK(core->remove(mount,"/target/moved/handle")==IFS_FS_BUSY);
+    CHECK(handles->resize(mount,file,3)==IFS_FS_OK);
+    CHECK(handles->sync(mount,file,0)==IFS_FS_OK);
+    CHECK(core->unmount(mount)==IFS_FS_BUSY);
+    CHECK(handles->close(mount,file)==IFS_FS_OK);
+    CHECK(handles->pread(mount,file,0,actual,sizeof(actual),&transferred)==IFS_FS_INVALID && !transferred);
+    CHECK(handles->open_dir(mount,"/target/moved",&cursor)==IFS_FS_OK);
+    CHECK(handles->next_dir(mount,cursor,&entry)==IFS_FS_OK);
     CHECK(core->create(mount,"/target/Case",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(handles->next_dir(mount,cursor,&entry)==IFS_FS_BUSY);
+    CHECK(handles->close_dir(mount,cursor)==IFS_FS_OK);
     CHECK(core->create(mount,"/target/case",IFS_FS_ENTRY_FILE)==(variant==5u?IFS_FS_OK:IFS_FS_EXISTS));
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);
@@ -257,6 +276,11 @@ int main(int argc,char **argv)
     CHECK(meta->readlink(mount,"/target/moved/link",link_target,sizeof(link_target),&link_bytes)==IFS_FS_OK &&
           link_bytes==10 && !strcmp(link_target,"../missing"));
     CHECK(meta->symlink(mount,"/denied","/target")==IFS_FS_ACCESS);
+    CHECK(handles->open(mount,"/target/moved/handle",IFS_FS_OPEN_WRITE,&file)==IFS_FS_ACCESS && !file);
+    CHECK(handles->open(mount,"/target/moved/handle",IFS_FS_OPEN_READ,&file)==IFS_FS_OK);
+    CHECK(handles->pread(mount,file,0,actual,sizeof(actual),&transferred)==IFS_FS_OK && transferred==3 && !memcmp(actual,"han",3));
+    CHECK(handles->pwrite(mount,file,0,"x",1,&transferred)==IFS_FS_ACCESS && !transferred);
+    CHECK(handles->close(mount,file)==IFS_FS_OK);
     CHECK(vol->check(mount,0,&errors)==IFS_FS_OK && !errors);
     CHECK(vol->scrub(mount,0,&errors)==IFS_FS_OK && !errors);
     CHECK(core->unmount(mount)==IFS_FS_OK);

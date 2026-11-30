@@ -773,3 +773,21 @@ int hfsplus_catalog_check_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *errors
     hp_dispose(x);h->release(h->context,x);hfsplus_catalog_close_v2(&fresh);
     return rc;
 }
+
+/* Handle writes resolve the native file record by CNID under the same
+ * exclusive transaction as pathname writes. No pathname reconstruction. */
+int hfsplus_catalog_data_id_v2(HfsPlusCatalogV2 *v,uint32_t id,uint64_t at,const void *data,uint32_t n,int trunc)
+{
+    if(!v||!v->host||id<16u||(!trunc&&n&&!data))return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
+    memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);
+    if(!rc){
+        HpRec *r=hp_byid(x,id);
+        if(!r)rc=IFS_FS_NOT_FOUND;
+        else if(rd16(hp_value(r))!=2||(rd16(hp_value(r)+42)&0170000u)==0120000u)rc=IFS_FS_INVALID;
+        else rc=hp_data_rec(x,r,0,at,data,n,trunc);
+        if(!rc)rc=hp_commit(x);
+    }
+    hp_dispose(x);h->release(h->context,x);return rc;
+}

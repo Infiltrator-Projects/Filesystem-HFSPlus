@@ -67,12 +67,24 @@ static int probe(const IfsFsHostRuntimeV2 *host, uint32_t *variant)
 /* Each mount owns its independent immutable format state. Opaque tokens
  * never point at reusable storage and are never recycled. */
 #define HFSPLUS_MAX_SESSIONS 32u
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+#define HFSPLUS_MAX_HANDLES 128u
+typedef struct {
+    uintptr_t token;
+    uint32_t id,type,flags,index;
+    uint64_t epoch;
+} HpHandle;
+#endif
 typedef struct {
     uintptr_t token;
     unsigned busy;
     IfsFsHostRuntimeV2 host;
     IfsFsVolumeInfoV2 info;
     HfsPlusCatalogV2 catalog;
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+    HpHandle handles[HFSPLUS_MAX_HANDLES];
+    uint64_t namespace_epoch;
+#endif
 } HfsPlusSession;
 static HfsPlusSession sessions[HFSPLUS_MAX_SESSIONS];
 static uintptr_t token_sequence;
@@ -189,6 +201,11 @@ static int unmount_volume(void *volume)
     HfsPlusSession *slot;
     int rc=acquire_mount(volume,&slot);
     if (rc!=IFS_FS_OK) return rc;
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+    for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i)
+        if(slot->handles[i].token)return release_mount(slot,IFS_FS_BUSY);
+    slot->namespace_epoch=0;
+#endif
     hfsplus_catalog_close_v2(&slot->catalog);
     slot->host=(IfsFsHostRuntimeV2){0};
     slot->info=(IfsFsVolumeInfoV2){0};
@@ -265,25 +282,186 @@ static const IfsFsDefragOpsV2 defrag_ops={
     .map=map_file
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-static int refresh_mutation(HfsPlusSession *slot,int rc)
+static int refresh_locked(HfsPlusSession *slot,int rc)
 {
     if(!rc){uint8_t header[512];rc=ifs_fs_host_read_bytes_v2(&slot->host,1024u,header,sizeof(header));
         if(!rc)slot->info.free_bytes=(uint64_t)be32(header+48u)*slot->info.block_bytes;
         else slot->catalog.mutation_fault=1u;}
-    return release_mount(slot,rc);
+    return rc;
+}
+static int refresh_mutation(HfsPlusSession *slot,int rc)
+{return release_mount(slot,refresh_locked(slot,rc));}
+static int namespace_mutation(HfsPlusSession *slot,int rc)
+{
+    if(!rc)++slot->namespace_epoch;
+    return refresh_mutation(slot,rc);
+}
+static int object_open(const HfsPlusSession *slot,uint32_t id)
+{
+    for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i)
+        if(slot->handles[i].token&&slot->handles[i].id==id)return 1;
+    return 0;
 }
 static int create_file(void *volume,const char *path,uint32_t type)
-{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_create_v2(&slot->catalog,path,type));}
+{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:namespace_mutation(slot,hfsplus_catalog_create_v2(&slot->catalog,path,type));}
 static int append_file(void *volume,const char *path,uint64_t pos,const void *data,uint32_t length)
 {HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_append_v2(&slot->catalog,path,pos,data,length));}
 static int truncate_file(void *volume,const char *path,uint64_t length)
 {HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_truncate_v2(&slot->catalog,path,length));}
 static int remove_file(void *volume,const char *path)
-{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_remove_v2(&slot->catalog,path));}
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    uint32_t id,type;
+    rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
+    if(!rc&&object_open(slot,id))rc=IFS_FS_BUSY;
+    if(!rc)rc=hfsplus_catalog_remove_v2(&slot->catalog,path);
+    return namespace_mutation(slot,rc);
+}
 static int rename_file(void *volume,const char *from,const char *to)
-{HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_rename_v2(&slot->catalog,from,to));}
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    uint32_t src,dst,type;
+    rc=hfsplus_catalog_identity_v2(&slot->catalog,from,&src,&type);
+    if(!rc){
+        rc=hfsplus_catalog_identity_v2(&slot->catalog,to,&dst,&type);
+        if(!rc&&src!=dst&&object_open(slot,dst))rc=IFS_FS_BUSY;
+        if(rc==IFS_FS_NOT_FOUND)rc=IFS_FS_OK;
+    }
+    if(!rc)rc=hfsplus_catalog_rename_v2(&slot->catalog,from,to);
+    return namespace_mutation(slot,rc);
+}
 #endif
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+/* Opaque tokens are globally monotonic and checked against the owning
+ * mount. A cursor becomes explicitly stale after namespace mutation. */
+static HpHandle *get_handle(HfsPlusSession *slot,void *token,uint32_t type)
+{
+    if(!token)return NULL;
+    for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i){
+        HpHandle *h=&slot->handles[i];
+        if(h->token==(uintptr_t)token&&h->type==type)return h;
+    }
+    return NULL;
+}
+static HpHandle *reserve_handle(HfsPlusSession *slot)
+{
+    HpHandle *h=NULL;
+    for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i)
+        if(!slot->handles[i].token){h=&slot->handles[i];break;}
+    if(!h)return NULL;
+    lock_registry();
+    if(token_sequence==UINTPTR_MAX){unlock_registry();return NULL;}
+    *h=(HpHandle){.token=++token_sequence};
+    unlock_registry();return h;
+}
+static int open_handle(void *volume,const char *path,uint32_t flags,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;
+    if(!path||!ifs_fs_open_flags_valid(flags))return IFS_FS_INVALID;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if((flags&IFS_FS_OPEN_WRITE)&&(slot->host.capabilities&IFS_FS_HOST_READ_ONLY))
+        return release_mount(slot,IFS_FS_ACCESS);
+    HpHandle *h=reserve_handle(slot);if(!h)return release_mount(slot,IFS_FS_BUSY);
+    uint32_t id=0,type=0;
+    rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
+    if(rc==IFS_FS_NOT_FOUND&&(flags&IFS_FS_OPEN_CREATE)){
+        rc=hfsplus_catalog_create_v2(&slot->catalog,path,IFS_FS_ENTRY_FILE);
+        if(!rc){++slot->namespace_epoch;rc=refresh_locked(slot,0);}
+        if(!rc)rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
+    }else if(!rc&&(flags&IFS_FS_OPEN_CREATE)&&(flags&IFS_FS_OPEN_EXCLUSIVE))rc=IFS_FS_EXISTS;
+    if(!rc&&type!=IFS_FS_ENTRY_FILE)
+        rc=type==IFS_FS_ENTRY_LINK&&!(flags&IFS_FS_OPEN_NOFOLLOW)?IFS_FS_UNSUPPORTED:IFS_FS_INVALID;
+    if(!rc&&(flags&IFS_FS_OPEN_TRUNCATE))
+        rc=refresh_locked(slot,hfsplus_catalog_data_id_v2(&slot->catalog,id,0,NULL,0,1));
+    if(rc){*h=(HpHandle){0};return release_mount(slot,rc);}
+    h->id=id;h->type=type;h->flags=flags;*out=(void *)h->token;
+    return release_mount(slot,IFS_FS_OK);
+}
+static int close_handle_kind(void *volume,void *token,uint32_t type)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    HpHandle *h=get_handle(slot,token,type);
+    if(!h)return release_mount(slot,IFS_FS_INVALID);
+    *h=(HpHandle){0};return release_mount(slot,IFS_FS_OK);
+}
+static int close_handle(void *v,void *h){return close_handle_kind(v,h,IFS_FS_ENTRY_FILE);}
+static int pread_handle(void *volume,void *token,uint64_t at,void *data,uint32_t cap,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(cap&&!data)return IFS_FS_INVALID;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    HpHandle *h=get_handle(slot,token,IFS_FS_ENTRY_FILE);
+    if(!h)rc=IFS_FS_INVALID;
+    else if(!(h->flags&IFS_FS_OPEN_READ))rc=IFS_FS_ACCESS;
+    else rc=hfsplus_catalog_read_id_v2(&slot->catalog,h->id,at,data,cap,bytes);
+    return release_mount(slot,rc);
+}
+static int pwrite_handle(void *volume,void *token,uint64_t at,const void *data,uint32_t n,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(n&&!data)return IFS_FS_INVALID;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    HpHandle *h=get_handle(slot,token,IFS_FS_ENTRY_FILE);
+    if(!h)rc=IFS_FS_INVALID;
+    else if(!(h->flags&IFS_FS_OPEN_WRITE))rc=IFS_FS_ACCESS;
+    else if(n)rc=refresh_locked(slot,hfsplus_catalog_data_id_v2(&slot->catalog,h->id,at,data,n,0));
+    if(!rc)*bytes=n;return release_mount(slot,rc);
+}
+static int resize_handle(void *volume,void *token,uint64_t bytes)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    HpHandle *h=get_handle(slot,token,IFS_FS_ENTRY_FILE);
+    if(!h)rc=IFS_FS_INVALID;
+    else if(!(h->flags&IFS_FS_OPEN_WRITE))rc=IFS_FS_ACCESS;
+    else rc=refresh_locked(slot,hfsplus_catalog_data_id_v2(&slot->catalog,h->id,bytes,NULL,0,1));
+    return release_mount(slot,rc);
+}
+static int sync_handle(void *volume,void *token,uint32_t flags)
+{
+    if(flags&~IFS_FS_SYNC_ALL)return IFS_FS_INVALID;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if(!get_handle(slot,token,IFS_FS_ENTRY_FILE))rc=IFS_FS_INVALID;
+    else if(slot->catalog.mutation_fault)rc=IFS_FS_IO_ERROR;
+    else if(!(slot->host.capabilities&IFS_FS_HOST_READ_ONLY))
+        rc=slot->host.flush&&slot->host.flush(slot->host.context)==0?IFS_FS_OK:IFS_FS_IO_ERROR;
+    return release_mount(slot,rc);
+}
+static int open_directory(void *volume,const char *path,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    uint32_t id,type;rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
+    if(rc)return release_mount(slot,rc);
+    if(type!=IFS_FS_ENTRY_DIRECTORY)return release_mount(slot,IFS_FS_INVALID);
+    HpHandle *h=reserve_handle(slot);if(!h)return release_mount(slot,IFS_FS_BUSY);
+    h->id=id;h->type=type;h->epoch=slot->namespace_epoch;*out=(void *)h->token;
+    return release_mount(slot,IFS_FS_OK);
+}
+static int next_directory(void *volume,void *token,IfsFsEntryV2 *entry)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    HpHandle *h=get_handle(slot,token,IFS_FS_ENTRY_DIRECTORY);
+    if(!h)rc=IFS_FS_INVALID;
+    else if(h->epoch!=slot->namespace_epoch)rc=IFS_FS_BUSY;
+    else if(h->index==UINT32_MAX)rc=IFS_FS_END;
+    else{
+        rc=hfsplus_catalog_list_id_v2(&slot->catalog,h->id,h->index,entry);
+        if(!rc)++h->index;
+    }
+    return release_mount(slot,rc);
+}
+static int close_directory(void *v,void *h){return close_handle_kind(v,h,IFS_FS_ENTRY_DIRECTORY);}
+static const IfsFsHandlesV2 handles_ops={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(handles_ops),IFS_FS_GROUP_HANDLES,0u,IFS_FS_HANDLE_ALL},
+    .open=open_handle,.close=close_handle,.pread=pread_handle,.pwrite=pwrite_handle,
+    .resize=resize_handle,.sync=sync_handle,.open_dir=open_directory,
+    .next_dir=next_directory,.close_dir=close_directory
+};
+
 /* Use the conventional macOS resource-fork name for the V2 stream. */
 static const char resource_name[]="com.apple.ResourceFork";
 static int stream_list(void *volume,const char *path,uint32_t index,char *name,uint32_t capacity,uint32_t *bytes)
@@ -570,7 +748,7 @@ static int metadata_readlink(void *volume,const char *path,char *out,uint32_t ca
 static int metadata_symlink(void *volume,const char *path,const char *target)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
-    return rc?rc:refresh_mutation(slot,hfsplus_catalog_symlink_v2(&slot->catalog,path,target));
+    return rc?rc:namespace_mutation(slot,hfsplus_catalog_symlink_v2(&slot->catalog,path,target));
 }
 static int metadata_set(void *volume,const char *path,const IfsFsMetadataV2 *m)
 {
@@ -643,6 +821,7 @@ static const IfsFsGroupHeaderV2 *query(
     if(id==IFS_FS_GROUP_METADATA)return &metadata_ops.header;
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     if(id==IFS_FS_GROUP_STREAMS)return &streams_ops.header;
+    if(id==IFS_FS_GROUP_HANDLES)return &handles_ops.header;
 #endif
     return NULL;
 }
@@ -662,7 +841,7 @@ static const IfsFsModuleApiV2 descriptor={
                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-                |IFS_FS_GROUP_BIT(IFS_FS_GROUP_STREAMS)
+                |IFS_FS_GROUP_BIT(IFS_FS_GROUP_STREAMS)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES)
 #endif
                 ,
     .query_group=query

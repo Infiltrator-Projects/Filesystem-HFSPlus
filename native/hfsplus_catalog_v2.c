@@ -386,7 +386,7 @@ static int is_private_metadata_directory(const HfsPlusEntry *e)
     return 1;
 }
 typedef struct {
-    uint32_t parent,wanted,count;
+    uint32_t parent,wanted,count,cnid;
     const char *name;
     uint32_t name_bytes;
     HfsPlusEntry result;
@@ -397,6 +397,7 @@ static int matches(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
 {
     if(s->root_record)return e->type==IFS_FS_ENTRY_DIRECTORY &&
         e->parent==1u && e->id==HFSPLUS_ROOT_CNID;
+    if(s->cnid)return e->type&&e->id==s->cnid;
     if(!e->type || e->parent!=s->parent)return 0;
     if(!s->name)return 1;
     uint8_t encoded[510];uint16_t count=0;
@@ -444,7 +445,7 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
             int eq=matches(v,&record,scan);
             if(eq<0){rc=eq==-2?IFS_FS_CORRUPT:IFS_FS_UNSUPPORTED;goto done;}
             if(eq>0) {
-                if(scan->name || scan->root_record) {
+                if(scan->name || scan->root_record || scan->cnid) {
                     /* The on-disk parent/name catalogue key is unique.
                      * Check subsequent leaves as well as the current leaf;
                      * accepting the first duplicate conceals corruption. */
@@ -458,7 +459,7 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
         uint32_t next=rd32(node);
         if(!next){
             rc=scan->verify_allocation ||
-                ((scan->name || scan->root_record) && scan->found)?IFS_FS_OK:IFS_FS_NOT_FOUND;
+                ((scan->name || scan->root_record || scan->cnid) && scan->found)?IFS_FS_OK:IFS_FS_NOT_FOUND;
             goto done;
         }
         if(next>=v->node_count || next==current) {
@@ -724,6 +725,44 @@ int hfsplus_catalog_map_v2(const HfsPlusCatalogV2 *v,const char *path,
 }
 
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+/* A CNID is stable across catalogue-key and parent changes. The hosted
+ * handle layer never stores a pathname as the identity of an open file. */
+static int hp_lookup_id(const HfsPlusCatalogV2 *v,uint32_t id,HfsPlusEntry *e)
+{
+    if(!v||!id||!e)return IFS_FS_INVALID;
+    if(v->mutation_fault)return IFS_FS_IO_ERROR;
+    if(id==2)return root_record(v,e);
+    HfsPlusScan scan={.cnid=id};
+    int rc=catalog_scan(v,&scan);if(!rc)*e=scan.result;return rc;
+}
+int hfsplus_catalog_identity_v2(const HfsPlusCatalogV2 *v,const char *path,uint32_t *id,uint32_t *type)
+{
+    if(!id||!type)return IFS_FS_INVALID;
+    *id=*type=0;
+    HfsPlusEntry e;int rc=lookup(v,path,&e);
+    if(!rc){*id=e.id;*type=e.type;}return rc;
+}
+int hfsplus_catalog_read_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint64_t off,void *data,uint32_t cap,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(cap&&!data)return IFS_FS_INVALID;
+    HfsPlusEntry e;int rc=hp_lookup_id(v,id,&e);if(rc)return rc;
+    if(e.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+    if(off>=e.fork.length||!cap)return IFS_FS_OK;
+    if(cap>e.fork.length-off)cap=(uint32_t)(e.fork.length-off);
+    rc=validate_extent_allocation(v,&e.fork);
+    if(!rc)rc=fork_read_raw(v,&e.fork,off,data,cap);
+    if(!rc)*bytes=cap;return rc;
+}
+int hfsplus_catalog_list_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint32_t index,IfsFsEntryV2 *out)
+{
+    HfsPlusEntry e;int rc=hp_lookup_id(v,id,&e);if(rc)return rc;
+    if(e.type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_INVALID;
+    HfsPlusScan scan={.parent=id,.wanted=index};rc=catalog_scan(v,&scan);
+    return rc==IFS_FS_NOT_FOUND?IFS_FS_END:rc?rc:emit(&scan.result,out);
+}
+
 /* Native resource forks have their own extent chain, including
  * overflow keys with fork type 0xff. They are not data-fork aliases. */
 int hfsplus_catalog_resource_size_v2(const HfsPlusCatalogV2 *v,const char *path,uint64_t *size)
