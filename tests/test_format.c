@@ -113,6 +113,10 @@ int main(int argc,char **argv)
     CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==IFS_FS_OK && !strcmp(label,"RenamedHFS"));
     CHECK(vol->set_label(mount,"")==IFS_FS_INVALID);
     CHECK(vol->sync(mount)==IFS_FS_OK);
+    uint64_t errors=UINT64_MAX;
+    CHECK(vol->check&&vol->scrub);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK && !errors);
+    CHECK(vol->check(mount,1,&errors)==IFS_FS_INVALID && !errors);
     IfsFsMetadataV2 change={.structure_bytes=sizeof(change),
         .mask=IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP|IFS_FS_METADATA_MODIFIED,
         .mode=0700u,.owner=123u,.group=456u,.modified_ns=1700000000000000000LL};
@@ -253,6 +257,8 @@ int main(int argc,char **argv)
     CHECK(meta->readlink(mount,"/target/moved/link",link_target,sizeof(link_target),&link_bytes)==IFS_FS_OK &&
           link_bytes==10 && !strcmp(link_target,"../missing"));
     CHECK(meta->symlink(mount,"/denied","/target")==IFS_FS_ACCESS);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK && !errors);
+    CHECK(vol->scrub(mount,0,&errors)==IFS_FS_OK && !errors);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     unsigned char primary[512],alternate[512];
     CHECK(pread(m.fd,primary,sizeof(primary),1024)==(ssize_t)sizeof(primary));

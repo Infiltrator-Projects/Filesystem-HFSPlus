@@ -224,17 +224,23 @@ done:hp_free(x,node);return rc;
 static uint32_t hp_id(HpRec *r){uint8_t *d=hp_value(r);return rd16(d)<=2?rd32(d+8):0;}
 static HpRec *hp_byid(HpTxn *x,uint32_t id)
 {for(uint32_t i=0;i<x->cat.n;++i)if(hp_id(&x->cat.r[i])==id)return &x->cat.r[i];return NULL;}
-static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v)
+static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
 {
     x->v=v;x->h=v->host;x->unit=v->block_bytes;x->blocks=v->blocks;x->mapbytes=v->bitmap_bytes;
     x->sector=x->h->logical_sector_bytes;x->alt=(uint64_t)x->blocks*x->unit-1024;
     if(v->mutation_fault)return IFS_FS_IO_ERROR;
-    if((x->h->capabilities&IFS_FS_HOST_READ_ONLY)||!(x->h->capabilities&IFS_FS_HOST_EXCLUSIVE)||
-       !(x->h->capabilities&IFS_FS_HOST_DURABLE)||!x->h->write_at||!x->h->flush)return IFS_FS_ACCESS;
+    if(!checking&&((x->h->capabilities&IFS_FS_HOST_READ_ONLY)||!(x->h->capabilities&IFS_FS_HOST_EXCLUSIVE)||
+       !(x->h->capabilities&IFS_FS_HOST_DURABLE)||!x->h->write_at||!x->h->flush))return IFS_FS_ACCESS;
     int rc=hp_read(x,1024,x->old,512);if(rc)return rc;
     memcpy(x->vh,x->old,512);rc=hp_read(x,x->alt,x->oldalt,512);if(rc)return rc;
     uint32_t attrs=rd32(x->vh+4);
-    if((attrs&((1u<<13)|(1u<<11)|(1u<<15)|(1u<<7)))||!(attrs&(1u<<8)))return IFS_FS_ACCESS;
+    if(checking){
+        if(attrs&(1u<<13))return IFS_FS_UNSUPPORTED;
+        if((attrs&(1u<<11))||!(attrs&(1u<<8)))return IFS_FS_CORRUPT;
+        /* Extended attribute and startup files require independent
+         * verification of their record graphs; do not certify them yet. */
+        if(rd32(x->vh+352+12)||rd32(x->vh+432+12))return IFS_FS_UNSUPPORTED;
+    }else if((attrs&((1u<<13)|(1u<<11)|(1u<<15)|(1u<<7)))||!(attrs&(1u<<8)))return IFS_FS_ACCESS;
     if(rd16(x->oldalt)!=rd16(x->old)||rd16(x->oldalt+2)!=rd16(x->old+2)||
        rd32(x->oldalt+40)!=x->unit||rd32(x->oldalt+44)!=x->blocks||
        rd32(x->vh+64)<16u)return IFS_FS_CORRUPT;
@@ -633,7 +639,7 @@ static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,u
 {
     if(!v||!v->host)return IFS_FS_INVALID;
     const IfsFsHostRuntimeV2 *host=v->host;HpTxn *x=host->allocate(host->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
-    memset(x,0,sizeof(*x));int rc=hp_load(x,v);
+    memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);
     if(!rc){
         if(op==0)rc=hp_create(x,path,bytes);
         else if(op==1)rc=hp_data(x,path,0,off,data,bytes,0);
@@ -654,7 +660,7 @@ int hfsplus_catalog_mutable_v2(HfsPlusCatalogV2 *v)
 {
     if(!v||!v->host)return IFS_FS_INVALID;
     HpTxn *x=v->host->allocate(v->host->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
-    memset(x,0,sizeof(*x));int rc=hp_load(x,v);hp_dispose(x);v->host->release(v->host->context,x);return rc;
+    memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);hp_dispose(x);v->host->release(v->host->context,x);return rc;
 }
 int hfsplus_catalog_create_v2(HfsPlusCatalogV2 *v,const char *p,uint32_t type){return hp_operation(v,p,NULL,0,0,NULL,type);}
 int hfsplus_catalog_append_v2(HfsPlusCatalogV2 *v,const char *p,uint64_t at,const void *data,uint32_t n)
@@ -680,3 +686,90 @@ int hfsplus_catalog_set_label_v2(HfsPlusCatalogV2 *v,const char *label)
 
 int hfsplus_catalog_symlink_v2(HfsPlusCatalogV2 *v,const char *path,const char *target)
 {return hp_operation(v,path,target,9,0,NULL,0);}
+
+/* Verify the actual native CNID graph, not a reconstructed directory
+ * listing. File threads are optional only when their flag is clear;
+ * folder threads are mandatory. Exact UTF-16 key bytes must match. */
+static int hp_check_namespace(HpTxn *x)
+{
+    uint32_t files=0,folders=0;
+    for(uint32_t i=0;i<x->cat.n;++i){
+        if(hp_cancel(x))return IFS_FS_BUSY;
+        HpRec *r=&x->cat.r[i];const uint8_t *d=hp_value(r);
+        uint32_t id=hp_id(r),parent=rd32(r->raw+2);uint16_t type=rd16(d);
+        if(!id){
+            HpRec *entry=hp_byid(x,parent);
+            if(!entry||rd16(r->raw+6)||type!=(rd16(hp_value(entry))==1?3:4)||
+               rd32(d+4)!=rd32(entry->raw+2)||rd16(d+8)!=rd16(entry->raw+6)||
+               memcmp(d+10,entry->raw+8,2u*rd16(d+8)))return IFS_FS_CORRUPT;
+            continue;
+        }
+        if(!rd16(r->raw+6))return IFS_FS_CORRUPT;
+        for(uint32_t j=i+1;j<x->cat.n;++j)if(hp_id(&x->cat.r[j])==id)return IFS_FS_CORRUPT;
+        unsigned threads=0;
+        for(uint32_t j=0;j<x->cat.n;++j){
+            HpRec *t=&x->cat.r[j];
+            if(!hp_id(t)&&rd32(t->raw+2)==id)++threads;
+        }
+        if(threads>1||(type==1&&threads!=1)||(type==2&&(rd16(d+2)&2u)&&threads!=1))
+            return IFS_FS_CORRUPT;
+        if(id==2){if(parent!=1||type!=1)return IFS_FS_CORRUPT;}
+        else{
+            uint32_t p=parent;
+            for(uint32_t depth=0;p!=2;++depth){
+                if(depth>=x->cat.n||p==id)return IFS_FS_CORRUPT;
+                HpRec *ancestor=hp_byid(x,p);
+                if(!ancestor||rd16(hp_value(ancestor))!=1)return IFS_FS_CORRUPT;
+                p=rd32(ancestor->raw+2);
+            }
+        }
+        if(type==1){
+            uint32_t count=0,subfolders=0;
+            for(uint32_t j=0;j<x->cat.n;++j){
+                HpRec *child=&x->cat.r[j];
+                if(hp_id(child)&&rd32(child->raw+2)==id){
+                    ++count;if(rd16(hp_value(child))==1)++subfolders;
+                }
+            }
+            if(rd32(d+4)!=count||((rd16(d+2)&16u)&&rd32(d+84)!=subfolders))return IFS_FS_CORRUPT;
+            if(id!=2)++folders;
+        }else if(type==2)++files;
+        else return IFS_FS_CORRUPT;
+    }
+    return files==rd32(x->vh+32)&&folders==rd32(x->vh+36)?IFS_FS_OK:IFS_FS_CORRUPT;
+}
+int hfsplus_catalog_check_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *errors,int scrub)
+{
+    if(!errors)return IFS_FS_INVALID;
+    *errors=0;
+    if(!v||!v->host||flags)return IFS_FS_INVALID;
+    if(v->mutation_fault)return IFS_FS_IO_ERROR;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HfsPlusCatalogV2 fresh={0};
+    int rc=hfsplus_catalog_open_v2(h,&fresh);
+    if(rc){if(rc==IFS_FS_CORRUPT)*errors=1;return rc;}
+    HpTxn *x=h->allocate(h->context,sizeof(*x));
+    if(!x){hfsplus_catalog_close_v2(&fresh);return IFS_FS_NO_MEMORY;}
+    memset(x,0,sizeof(*x));
+    rc=hp_load(x,&fresh,1);
+    if(!rc)rc=hp_check_namespace(x);
+    if(!rc&&scrub){
+        const uint32_t chunk=x->unit<65536u?x->unit:65536u;
+        uint8_t *data=hp_alloc(x,chunk);
+        if(!data)rc=IFS_FS_NO_MEMORY;
+        else{
+            for(uint32_t b=0;b<x->blocks&&!rc;++b){
+                if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+                if(!hp_bit(x->map,b))continue;
+                for(uint32_t off=0;off<x->unit&&!rc;){
+                    uint32_t n=x->unit-off;if(n>chunk)n=chunk;
+                    rc=hp_read(x,(uint64_t)b*x->unit+off,data,n);off+=n;
+                }
+            }
+            hp_free(x,data);
+        }
+    }
+    if(rc==IFS_FS_CORRUPT||rc==IFS_FS_IO_ERROR)*errors=1;
+    hp_dispose(x);h->release(h->context,x);hfsplus_catalog_close_v2(&fresh);
+    return rc;
+}
