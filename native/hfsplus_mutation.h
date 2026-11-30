@@ -919,8 +919,8 @@ static int hp_commit(HpTxn *x)
 /* Resize the actual allocation geometry, not the enclosing host media.
  * The old alternate header is retired and the new header and bitmap are
  * committed with the catalogue/extents transaction. A tail containing live
- * extents requires a separate relocation pass. Journal replay currently
- * assumes unchanged volume geometry, so journalled resize is not attempted. */
+ * extents requires a separate relocation pass. Journalled volumes use
+ * the same native ring and geometry-aware replay validation. */
 int hfsplus_catalog_resize_v2(HfsPlusCatalogV2 *v,uint64_t bytes,uint32_t flags)
 {
     if(!v||!v->host||flags||!v->block_bytes||bytes%v->block_bytes||
@@ -928,7 +928,7 @@ int hfsplus_catalog_resize_v2(HfsPlusCatalogV2 *v,uint64_t bytes,uint32_t flags)
        bytes/v->block_bytes>UINT32_MAX)return IFS_FS_INVALID;
     const IfsFsHostRuntimeV2 *h=v->host;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(v->journalled)return IFS_FS_UNSUPPORTED;
+    if(v->journalled&&bytes%h->logical_sector_bytes)return IFS_FS_INVALID;
     HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
     memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);
     const uint32_t wanted=(uint32_t)(bytes/v->block_bytes);

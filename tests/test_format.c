@@ -12,7 +12,7 @@
 #include <sys/random.h>
 typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes,discards,fail_discard;
     uint64_t discard_at,discard_bytes,journal_at,journal_length;
-    unsigned journal_published,fail_home;uint64_t base;} Media;
+    unsigned journal_published,fail_home,fail_retire;uint64_t base;} Media;
 static int rd(void *ctx,uint64_t at,void *p,uint32_t n)
 {
     Media *m=ctx;
@@ -32,8 +32,11 @@ static int wr(void *ctx,uint64_t at,const void *p,uint32_t n)
     if(m->journal_at){
         if(at==m->journal_at&&n>=44u){
             const uint8_t *b=p;
-            if(b[0]==0x4a&&b[1]==0x4e&&b[2]==0x4c&&b[3]==0x78)
-                m->journal_published=test_get64(b+8)!=test_get64(b+16);
+            if(b[0]==0x4a&&b[1]==0x4e&&b[2]==0x4c&&b[3]==0x78){
+                unsigned active=test_get64(b+8)!=test_get64(b+16);
+                if(m->fail_retire&&m->journal_published&&!active)return -1;
+                m->journal_published=active;
+            }
         }
         if(m->fail_home&&m->journal_published&&
            (at<m->journal_at||at>=m->journal_at+m->journal_length))return -1;
@@ -660,6 +663,39 @@ int main(int argc,char **argv)
     CHECK(core->rename(mount,"/crash","/.journal")==IFS_FS_ACCESS);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&jro,&mount,&info)==IFS_FS_OK);
+    CHECK(core->read(mount,"/crash",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"restored",8));
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK);
+    /* Failure before any home sector is written: shrink is visible via
+     * the journal overlay and must be physically replayable. */
+    j.fail_home=1;
+    CHECK(vol->resize(mount,j.bytes/2,0)==IFS_FS_IO_ERROR&&j.journal_published);
+    CHECK(core->unmount(mount)==IFS_FS_OK);j.fail_home=0;
+    CHECK(core->mount(&jro,&mount,&info)==IFS_FS_OK&&info.total_bytes==j.bytes/2);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+    CHECK(core->read(mount,"/crash",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"restored",8));
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK&&info.total_bytes==j.bytes/2&&!j.journal_published);
+    /* Interrupted growth references the new alternate beyond the old
+     * geometry. Replay must validate the committed larger header. */
+    j.fail_home=1;
+    CHECK(vol->resize(mount,j.bytes,0)==IFS_FS_IO_ERROR&&j.journal_published);
+    CHECK(core->unmount(mount)==IFS_FS_OK);j.fail_home=0;
+    CHECK(core->mount(&jro,&mount,&info)==IFS_FS_OK&&info.total_bytes==j.bytes);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK&&info.total_bytes==j.bytes&&!j.journal_published);
+    /* Failure after all home writes but before retiring the journal:
+     * the old alternate lies outside both now-visible geometries. */
+    j.fail_retire=1;
+    CHECK(vol->resize(mount,j.bytes/2,0)==IFS_FS_IO_ERROR&&j.journal_published);
+    CHECK(core->unmount(mount)==IFS_FS_OK);j.fail_retire=0;
+    CHECK(core->mount(&jro,&mount,&info)==IFS_FS_OK&&info.total_bytes==j.bytes/2);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK&&info.total_bytes==j.bytes/2&&!j.journal_published);
+    CHECK(vol->resize(mount,j.bytes,0)==IFS_FS_OK);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
     CHECK(core->read(mount,"/crash",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"restored",8));
     CHECK(core->unmount(mount)==IFS_FS_OK);
     close(j.fd);

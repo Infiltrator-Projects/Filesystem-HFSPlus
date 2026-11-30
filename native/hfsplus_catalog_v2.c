@@ -274,7 +274,7 @@ static int journal_parse_replay(HfsPlusCatalogV2 *v,uint64_t start,uint64_t end,
                                 uint32_t list,int little)
 {
     uint64_t remaining=end>=start?end-start:v->journal_size-start+end-v->journal_header_bytes;
-    uint64_t pos=start,fs_bytes=(uint64_t)v->blocks*v->block_bytes;
+    uint64_t pos=start,fs_bytes=v->host->volume_bytes;
     uint64_t info=(uint64_t)v->journal_info_block*v->block_bytes;
     uint32_t previous=0;
     int first=1;
@@ -374,6 +374,53 @@ static int journal_prepare(HfsPlusCatalogV2 *v,const uint8_t *vh)
     }
     return IFS_FS_OK;
 }
+/* The ring is initially parsed within the host lease, since a committed
+ * grow may reference sectors beyond the pre-replay volume. Once the
+ * overlaid primary header is known, narrow that authority to the union
+ * of the old and new geometries. After a shrink's primary header reaches
+ * home, the only legitimate outlying patch is its retired alternate
+ * header sector. Verify that patch changes no unrelated byte. */
+static int journal_resize_bounds(HfsPlusCatalogV2 *v,uint32_t before,const uint8_t *vh)
+{
+    uint64_t limit=(uint64_t)(before>v->blocks?before:v->blocks)*v->block_bytes;
+    unsigned retired=0;int rc=IFS_FS_OK;
+    for(uint32_t i=0;i<v->journal_count;++i){
+        const HfsPlusJournalSpanV2 *s=&v->journal_spans[i];
+        if(s->target<=limit&&s->length<=limit-s->target)continue;
+        if(s->target<limit||s->length!=v->journal_header_bytes||
+           s->target%s->length||++retired>1u)return IFS_FS_CORRUPT;
+        uint8_t *old=v->host->allocate(v->host->context,2u*s->length);
+        if(!old)return IFS_FS_NO_MEMORY;
+        uint8_t *next=old+s->length;
+        rc=read_bytes(v->host,s->target,old,s->length);
+        if(!rc)rc=journal_ring_read(v,s->ring_offset,next,s->length);
+        unsigned valid=0;
+        if(!rc)for(uint32_t off=0;off+512u<=s->length;off+=512u){
+            uint64_t prior=s->target+off+1024u;
+            if(prior<=limit||prior>v->host->volume_bytes||prior%v->block_bytes)continue;
+            unsigned zero=1,oldzero=1;
+            for(uint32_t k=0;k<512u;++k){if(next[off+k])zero=0;if(old[off+k])oldzero=0;}
+            if(!zero||memcmp(old,next,off)||
+               memcmp(old+off+512u,next+off+512u,s->length-off-512u))continue;
+            if(oldzero||(rd16(old+off)==rd16(vh)&&rd16(old+off+2)==rd16(vh+2)&&
+               rd32(old+off+40)==v->block_bytes&&
+               (uint64_t)rd32(old+off+44)*v->block_bytes==prior&&
+               !memcmp(old+off+104,vh+104,8))){valid=1;break;}
+        }
+        v->host->release(v->host->context,old);
+        if(rc)return rc;
+        if(!valid)return IFS_FS_CORRUPT;
+    }
+    if(before!=v->blocks||retired){
+        uint8_t alternate[512];
+        uint64_t end=(uint64_t)v->blocks*v->block_bytes;
+        if(end<4096u)return IFS_FS_CORRUPT;
+        rc=catalog_read_bytes(v,end-1024u,alternate,sizeof(alternate));
+        if(rc)return rc;
+        if(memcmp(vh,alternate,sizeof(alternate)))return IFS_FS_CORRUPT;
+    }
+    return IFS_FS_OK;
+}
 static int journal_validate_allocation(const HfsPlusCatalogV2 *v)
 {
     if(!v->journalled)return IFS_FS_OK;
@@ -422,14 +469,25 @@ int hfsplus_catalog_open_v2(const IfsFsHostRuntimeV2 *host,HfsPlusCatalogV2 *v)
     if(attrib&(1u<<11))return IFS_FS_CORRUPT; /* inconsistent volume */
     rc=journal_prepare(v,vh);if(rc)goto fail;
     if(v->journal_replayed){
+        uint32_t before=v->blocks;uint8_t identity[8];memcpy(identity,vh+104,8);
         rc=catalog_read_bytes(v,1024u,vh,sizeof(vh));if(rc)goto fail;
         attrib=rd32(vh+4);free_blocks=rd32(vh+48);
         if(rd16(vh)!=sig||rd16(vh+2)!=version||
-           rd32(vh+40)!=v->block_bytes||rd32(vh+44)!=v->blocks||
+           rd32(vh+40)!=v->block_bytes||
            rd32(vh+12)!=v->journal_info_block||!(attrib&(1u<<13))||
-           (attrib&(1u<<11))||rd32(vh+8)!=0x4846534au||free_blocks>v->blocks){
+           (attrib&(1u<<11))||rd32(vh+8)!=0x4846534au){
             rc=IFS_FS_CORRUPT;goto fail;
         }
+        v->blocks=rd32(vh+44);
+        uint64_t end=(uint64_t)v->blocks*v->block_bytes;
+        if(!v->blocks||free_blocks>v->blocks||end>host->volume_bytes||end<4096u||
+           v->journal_info_block>=v->blocks||
+           (uint64_t)(v->journal_info_block+1ull)*v->block_bytes>end-1024u||
+           v->journal_offset>end-1024u||v->journal_size>end-1024u-v->journal_offset||
+           (before!=v->blocks&&memcmp(identity,vh+104,8))){
+            rc=IFS_FS_CORRUPT;goto fail;
+        }
+        rc=journal_resize_bounds(v,before,vh);if(rc)goto fail;
     }
     if(v->journalled&&!(attrib&(1u<<8))&&!v->journal_replayed){rc=IFS_FS_UNSUPPORTED;goto fail;}
     v->free_blocks=free_blocks;
