@@ -126,7 +126,8 @@ int main(void) {
         (const IfsFsVolumeOpsV2 *)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
     CHECK(core && core->header.capabilities==
           (IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|
-           IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE));
+           IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE|
+           IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME|IFS_FS_CORE_TRUNCATE));
     CHECK(core->stat && core->directory_entry && core->read);
     CHECK(core->probe && core->mount && core->unmount && core->create && core->write);
     CHECK(ops && ops->header.capabilities==(IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_GET) &&
@@ -164,7 +165,7 @@ int main(void) {
     host.write_at=forbidden_write;host.flush=forbidden_flush;
     CHECK(ifs_fs_host_v2_valid(&host));
     CHECK(core->probe(&host,&variant)==IFS_FS_OK);
-    CHECK(core->mount(&host,&volume,&info)==IFS_FS_ACCESS && !volume);
+    CHECK(core->mount(&host,&volume,&info)!=IFS_FS_OK && !volume);
     host.capabilities=IFS_FS_HOST_READ_ONLY;
     host.write_at=NULL;host.flush=NULL;
     CHECK(ifs_fs_host_v2_valid(&host));

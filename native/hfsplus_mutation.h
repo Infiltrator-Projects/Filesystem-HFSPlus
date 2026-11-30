@@ -207,7 +207,7 @@ static int hp_loadtree(HpTxn *x,HpFork *f,HpRecords *records,HpTree *tree,int ca
                 HfsPlusEntry e;rc=decode_record(node,size,a,b,&e);if(rc)goto done;
                 unsigned typ=rd16(r.raw+key);
                 if((typ==1&&r.len-key!=88)||(typ==2&&r.len-key!=248)||
-                   ((typ==3||typ==4)&&(rd16(r.raw+6)||r.len-key<10||r.len-key!=10u+2u*rd16(r.raw+key+8)))){
+                   ((typ==3||typ==4)&&(rd16(r.raw+6)||r.len-key<10||r.len-key<10u+2u*rd16(r.raw+key+8)||r.len-key>520u))){
                     rc=IFS_FS_CORRUPT;goto done;
                 }
             }else if(rd16(r.raw)!=10||r.len!=76||r.raw[3]||(r.raw[2]!=0&&r.raw[2]!=255)){rc=IFS_FS_CORRUPT;goto done;}
@@ -404,8 +404,9 @@ static int hp_commit(HpTxn *x)
     if(rd32(x->vh+68)==UINT32_MAX)return IFS_FS_NO_SPACE;
     hp32(x->vh+68,rd32(x->vh+68)+1u);
     rc=hp_fstage(x,&x->bf,0,x->map,x->mapbytes);
-    if(!rc)rc=hp_stage(x,x->alt,x->vh,512);
-    if(!rc)rc=hp_stage(x,1024,x->vh,512);
+    uint8_t pending[512];memcpy(pending,x->vh,512);hp32(pending+4,(rd32(pending+4)&~(1u<<8))|(1u<<11));
+    if(!rc)rc=hp_stage(x,x->alt,pending,512);
+    if(!rc)rc=hp_stage(x,1024,pending,512);
     if(rc)return rc;
     uint8_t dirty[512];memcpy(dirty,x->old,512);hp32(dirty+4,(rd32(dirty+4)&~(1u<<8))|(1u<<11));
     rc=hp_write(x,1024,dirty,512);if(!rc)rc=hp_write(x,x->alt,dirty,512);
@@ -414,6 +415,10 @@ static int hp_commit(HpTxn *x)
     if(!rc)for(HpPatch *p=x->head;p;p=p->next){
         if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}attempted=p;rc=hp_write(x,p->at,p->bytes+x->sector,x->sector);if(rc)break;
     }
+    if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
+    if(!rc)rc=hp_write(x,x->alt,x->vh,512);
+    if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
+    if(!rc)rc=hp_write(x,1024,x->vh,512);
     if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
     if(rc){
         int bad=0;for(HpPatch *p=attempted;p;p=p->prev)if(hp_write(x,p->at,p->bytes,x->sector))bad=1;

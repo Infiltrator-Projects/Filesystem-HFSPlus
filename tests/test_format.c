@@ -157,6 +157,47 @@ int main(int argc,char **argv)
         }
     }
     CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK);
+    CHECK(core->create(mount,"/nested",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
+    CHECK(core->create(mount,"/nested/child",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
+    for(unsigned i=0;i<64u;++i){
+        snprintf(path,sizeof(path),"/nested/child/f%03u",i);
+        CHECK(core->create(mount,path,IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    }
+    for(unsigned i=0;i<12u;++i){
+        memset(payload,(int)(i+1u),sizeof(payload));
+        CHECK(core->write(mount,"/nested/child/f000",(uint64_t)i*sizeof(payload),payload,sizeof(payload))==IFS_FS_OK);
+        CHECK(core->write(mount,"/nested/child/f001",(uint64_t)i*sizeof(payload),payload,sizeof(payload))==IFS_FS_OK);
+    }
+    IfsFsExtentV2 many[32]={{0}};uint32_t many_count=0;
+    CHECK(map->map(mount,"/nested/child/f000",0,many,32,&many_count)==IFS_FS_OK && many_count>8u);
+    CHECK(core->remove(mount,"/nested/child")!=IFS_FS_OK);
+    CHECK(core->rename(mount,"/nested","/nested/child/cycle")!=IFS_FS_OK);
+    CHECK(core->rename(mount,"/nested/child","/target/moved")==IFS_FS_OK);
+    CHECK(core->rename(mount,"/target/moved/f000","/target/moved/f001")==IFS_FS_OK);
+    CHECK(core->stat(mount,"/target/moved/f000",&entry)==IFS_FS_NOT_FOUND);
+    CHECK(core->stat(mount,"/target/moved/f001",&entry)==IFS_FS_OK && entry.size_bytes==12u*4096u);
+    for(unsigned i=0;i<12u;++i){
+        memset(payload,(int)(i+1u),sizeof(payload));
+        CHECK(core->read(mount,"/target/moved/f001",(uint64_t)i*sizeof(payload),actual,sizeof(actual))==IFS_FS_OK);
+        CHECK(!memcmp(payload,actual,sizeof(actual)));
+    }
+    CHECK(core->truncate(mount,"/target/moved/f001",4097u)==IFS_FS_OK);
+    CHECK(core->write(mount,"/target/moved/f001",8192u,"end",3u)==IFS_FS_OK);
+    CHECK(core->read(mount,"/target/moved/f001",4097u,actual,4095u)==IFS_FS_OK);
+    for(unsigned i=0;i<4095u;++i)CHECK(actual[i]==0);
+    CHECK(core->write(mount,"/target/moved/f001",0,"new",3u)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/caf\xc3\xa9",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/target/cafe\xcc\x81",&entry)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/Case",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/case",IFS_FS_ENTRY_FILE)==(variant==5u?IFS_FS_OK:IFS_FS_EXISTS));
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);
+    CHECK(core->read(mount,"/target/moved/f001",0,actual,3)==IFS_FS_OK && !memcmp(actual,"new",3));
+    CHECK(core->read(mount,"/target/moved/f001",8192u,actual,3)==IFS_FS_OK && !memcmp(actual,"end",3));
+    CHECK(core->stat(mount,"/target/moved/f063",&entry)==IFS_FS_OK);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
     unsigned char primary[512],alternate[512];
     CHECK(pread(m.fd,primary,sizeof(primary),1024)==(ssize_t)sizeof(primary));
     CHECK(pread(m.fd,alternate,sizeof(alternate),(off_t)(m.bytes-1024u))==(ssize_t)sizeof(alternate));
