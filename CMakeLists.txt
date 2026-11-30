@@ -11,7 +11,7 @@ set(INFILTRATR_COMMON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(INFILTRATR_COMMON_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(infiltratr_common
   GIT_REPOSITORY https://github.com/Infiltrator-Projects/Libraries.git
-  GIT_TAG 5be5da90488d748a2375b2a850236724e3b4ca76)
+  GIT_TAG fe342973002e37280f5dc9f915d4a03a0a5ad634)
 FetchContent_MakeAvailable(infiltratr_common)
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
@@ -43,7 +43,7 @@ add_custom_command(OUTPUT "${HFSPLUS_FIRMWARE_ELF}"
     "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
   COMMAND "${CMAKE_COMMAND}" --build "${HFSPLUS_FIRMWARE_DIR}" --parallel 2
   DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c
-    module/hfsplus_module.c native/hfsplus_catalog_v2.c
+    module/hfsplus_module.c include/ifs_hfsplus_format_options_v2.h native/hfsplus_catalog_v2.c
     native/hfsplus_catalog_v2.h native/hfsplus_names.h native/hfsplus_mutation.h native/hfsplus_decmpfs.h
     "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
   VERBATIM)

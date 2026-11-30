@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <infiltratr/filesystem_module_v2.h>
+#include "../include/ifs_hfsplus_format_options_v2.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -490,6 +491,24 @@ int main(int argc,char **argv)
     j.fd=mkstemp(journal_path);CHECK(j.fd>=0);unlink(journal_path);
     CHECK(ftruncate(j.fd,(off_t)j.bytes)==0);
     IfsFsHostRuntimeV2 jhost=h,jro=ro;jhost.context=&j;jro.context=&j;
+    IfsHfsPlusFormatOptionsV2 journal_options={.structure_bytes=sizeof(journal_options),
+        .flags=IFS_HFSPLUS_FORMAT_JOURNALLED,.journal_bytes=1};
+    jhost.options_format_id="hfsplus";jhost.options_data=&journal_options;
+    jhost.options_bytes=sizeof(journal_options);
+    CHECK(vol->format(&jhost,variant,"JournalHFS",0)==IFS_FS_INVALID&&!j.writes);
+    journal_options.journal_bytes=1024u*1024u;
+    CHECK(vol->format(&jhost,variant,"NativeJournal",0)==IFS_FS_OK);
+    CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/.journal",&entry)==IFS_FS_NOT_FOUND);
+    CHECK(core->stat(mount,"/.journal_info_block",&entry)==IFS_FS_NOT_FOUND);
+    CHECK(core->create(mount,"/direct",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->write(mount,"/direct",0,"native journal",14)==IFS_FS_OK);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&jro,&mount,&info)==IFS_FS_OK);
+    CHECK(core->read(mount,"/direct",0,actual,14)==IFS_FS_OK&&!memcmp(actual,"native journal",14));
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    jhost.options_format_id=NULL;jhost.options_data=NULL;jhost.options_bytes=0;
     CHECK(vol->format(&jhost,variant,"JournalHFS",0)==IFS_FS_OK);
     CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK);
     CHECK(core->create(mount,"/.journal_info_block",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
