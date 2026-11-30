@@ -285,7 +285,7 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
          * attributes; hardlinks redirect to the private inode directory.
          * Neither can safely be treated as an ordinary data fork without
          * the matching native attribute/hardlink engine. */
-        if((rd16(data+2u)&0x000cu) != 0u ||
+        if((data[41u]&0x20u) != 0u ||
            (rd32(data+48u)==0x686c6e6bu &&
             rd32(data+52u)==0x6866732bu))
             return IFS_FS_UNSUPPORTED;
