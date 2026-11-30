@@ -615,7 +615,7 @@ int main(int argc,char **argv)
     CHECK(leaf==1u);
     CHECK(pread(cm.fd,cn,sizeof(cn),(off_t)(attr_at+8192u))==sizeof(cn));
     uint32_t acount=(uint32_t)cn[10]<<8|cn[11];
-    CHECK(acount==6u);
+    CHECK(acount==8u);
     for(uint32_t i=0;i<acount;++i){
         uint32_t start=(uint32_t)cn[8192-2*(i+1)]<<8|cn[8193-2*(i+1)];
         CHECK(cn[start+14+2*16+1]=='t');

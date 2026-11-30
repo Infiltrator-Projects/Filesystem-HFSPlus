@@ -214,7 +214,7 @@ static int hp_fse_freq(const uint8_t *p,uint32_t bytes,uint16_t *freq)
     if(bytes>720u)return IFS_FS_CORRUPT;
     HpBits b={p,bytes,0};
     for(unsigned i=0;i<360u;++i){
-        uint32_t v,x;int rc=hp_bits(&b,1,&x);if(rc)return rc;
+        uint32_t v=0,x;int rc=hp_bits(&b,1,&x);if(rc)return rc;
         if(!x){rc=hp_bits(&b,1,&v);}
         else{
             rc=hp_bits(&b,1,&x);if(rc)return rc;
