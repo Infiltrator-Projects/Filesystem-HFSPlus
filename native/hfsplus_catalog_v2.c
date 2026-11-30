@@ -26,6 +26,46 @@ static int read_bytes(const IfsFsHostRuntimeV2 *h,uint64_t offset,
     if(!n)return IFS_FS_OK;
     return ifs_fs_host_read_bytes_v2(h,offset,out,n);
 }
+/* Ring offsets are journal-relative, and wrap immediately past the
+ * journal header. Replay spans retain their on-media source offsets;
+ * only the index, not the entire journal payload, occupies memory. */
+static uint64_t journal_advance(const HfsPlusCatalogV2 *v,uint64_t pos,uint64_t n)
+{
+    uint64_t tail=v->journal_size-pos;
+    return n<tail?pos+n:v->journal_header_bytes+(n-tail);
+}
+static int journal_ring_read(const HfsPlusCatalogV2 *v,uint64_t pos,void *out,uint32_t n)
+{
+    if(pos<v->journal_header_bytes||pos>=v->journal_size||
+       n>v->journal_size-v->journal_header_bytes)return IFS_FS_CORRUPT;
+    uint8_t *p=out;
+    while(n){
+        uint64_t tail=v->journal_size-pos;
+        uint32_t take=tail<n?(uint32_t)tail:n;
+        int rc=read_bytes(v->host,v->journal_offset+pos,p,take);
+        if(rc)return rc;
+        p+=take;n-=take;pos=journal_advance(v,pos,take);
+    }
+    return IFS_FS_OK;
+}
+static int catalog_read_bytes(const HfsPlusCatalogV2 *v,uint64_t offset,void *out,uint32_t n)
+{
+    int rc=read_bytes(v->host,offset,out,n);
+    if(rc||!n)return rc;
+    uint64_t end=offset+n;
+    /* Chronological application makes later journal records supersede
+     * earlier writes to the same physical region. */
+    for(uint32_t i=0;i<v->journal_count;++i){
+        const HfsPlusJournalSpanV2 *s=&v->journal_spans[i];
+        uint64_t lo=offset>s->target?offset:s->target;
+        uint64_t hi=end<s->target+s->length?end:s->target+s->length;
+        if(lo>=hi)continue;
+        rc=journal_ring_read(v,journal_advance(v,s->ring_offset,lo-s->target),
+                              (uint8_t*)out+(size_t)(lo-offset),(uint32_t)(hi-lo));
+        if(rc)return rc;
+    }
+    return IFS_FS_OK;
+}
 static void parse_fork(const uint8_t *p,HfsPlusForkV2 *f)
 {
     memset(f,0,sizeof(*f));
@@ -58,7 +98,7 @@ static int fork_read_inline(const HfsPlusCatalogV2 *v,
             uint64_t chunk=logical+span-off;
             if(chunk>target-off)chunk=target-off;
             uint64_t physical=(uint64_t)e->start*v->block_bytes+(off-logical);
-            int rc=read_bytes(v->host,physical,dst,(uint32_t)chunk);
+            int rc=catalog_read_bytes(v,physical,dst,(uint32_t)chunk);
             if(rc!=IFS_FS_OK)return rc;
             off+=chunk;dst+=chunk;
             if(off==target)return IFS_FS_OK;
@@ -151,7 +191,7 @@ static int fork_read_raw(const HfsPlusCatalogV2 *v,const HfsPlusForkV2 *f,uint64
         uint64_t span=(uint64_t)all[i].count*v->block_bytes;
         if(off>=logical&&off-logical<span){
             uint64_t take=span-(off-logical);if(take>remain)take=remain;
-            rc=read_bytes(v->host,(uint64_t)all[i].start*v->block_bytes+off-logical,dst,(uint32_t)take);if(rc)break;
+            rc=catalog_read_bytes(v,(uint64_t)all[i].start*v->block_bytes+off-logical,dst,(uint32_t)take);if(rc)break;
             off+=take;dst+=take;remain-=(uint32_t)take;
         }
         logical+=span;
@@ -181,15 +221,100 @@ static uint32_t journal_checksum_v2(const uint8_t *p,uint32_t n,uint32_t field)
     }
     return ~sum;
 }
-static int journal_validate_clean(HfsPlusCatalogV2 *v,const uint8_t *vh)
+static uint16_t journal_u16(const uint8_t *p,int little)
+{return little?(uint16_t)((uint16_t)p[0]|((uint16_t)p[1]<<8)):rd16(p);}
+static int journal_add_span(HfsPlusCatalogV2 *v,uint64_t target,uint64_t pos,uint32_t length)
+{
+    if(v->journal_count==v->journal_capacity){
+        uint32_t cap=v->journal_capacity?v->journal_capacity*2u:64u;
+        if(cap<v->journal_capacity||cap>SIZE_MAX/sizeof(HfsPlusJournalSpanV2))return IFS_FS_NO_MEMORY;
+        HfsPlusJournalSpanV2 *a=v->host->allocate(v->host->context,(size_t)cap*sizeof(*a));
+        if(!a)return IFS_FS_NO_MEMORY;
+        if(v->journal_count)memcpy(a,v->journal_spans,(size_t)v->journal_count*sizeof(*a));
+        if(v->journal_spans)v->host->release(v->host->context,v->journal_spans);
+        v->journal_spans=a;v->journal_capacity=cap;
+    }
+    v->journal_spans[v->journal_count++]=(HfsPlusJournalSpanV2){target,pos,length};
+    return IFS_FS_OK;
+}
+static int journal_data_checksum(const HfsPlusCatalogV2 *v,uint64_t pos,uint32_t bytes,uint32_t expected)
+{
+    uint32_t sum=0;uint8_t chunk[512];
+    while(bytes){
+        if(v->host->cancelled&&v->host->cancelled(v->host->context))return IFS_FS_BUSY;
+        uint32_t n=bytes<sizeof(chunk)?bytes:sizeof(chunk);
+        int rc=journal_ring_read(v,pos,chunk,n);if(rc)return rc;
+        for(uint32_t i=0;i<n;++i)sum=(sum<<8)^(sum+chunk[i]);
+        pos=journal_advance(v,pos,n);bytes-=n;
+    }
+    return ~sum==expected?IFS_FS_OK:IFS_FS_CORRUPT;
+}
+/* Validate the complete advertised active ring before any catalogue data
+ * are returned. No writes occur. The index supports circular records,
+ * overlapping transactions, killed blocks and native data checksums. */
+static int journal_parse_replay(HfsPlusCatalogV2 *v,uint64_t start,uint64_t end,
+                                uint32_t list,int little)
+{
+    uint64_t remaining=end>=start?end-start:v->journal_size-start+end-v->journal_header_bytes;
+    uint64_t pos=start,fs_bytes=(uint64_t)v->blocks*v->block_bytes;
+    uint64_t info=(uint64_t)v->journal_info_block*v->block_bytes;
+    uint32_t previous=0;
+    int first=1;
+    while(remaining){
+        if(v->host->cancelled&&v->host->cancelled(v->host->context))return IFS_FS_BUSY;
+        if(remaining<list)return IFS_FS_CORRUPT;
+        uint8_t hdr[32],entry[16];
+        int rc=journal_ring_read(v,pos,hdr,sizeof(hdr));if(rc)return rc;
+        uint32_t num=journal_u16(hdr+2,little),used=journal_u32(hdr+4,little),
+                 flags=journal_u32(hdr+12,little),seq=journal_u32(hdr+28,little);
+        if(!num||num>(list-16u)/16u||used<list||used>remaining||
+           used%v->journal_header_bytes||journal_checksum_v2(hdr,sizeof(hdr),8)!=journal_u32(hdr+8,little))
+            return IFS_FS_CORRUPT;
+        if(flags&~3u)return IFS_FS_UNSUPPORTED;
+        /* Modern journal block lists use the first-record marker and
+         * sequence; old lists may leave both fields zero. */
+        if(seq&&first&&!(flags&2u))return IFS_FS_CORRUPT;
+        if(previous&&seq){
+            if(flags&2u){if(seq!=previous+1u)return IFS_FS_CORRUPT;}
+            else if(seq!=previous)return IFS_FS_CORRUPT;
+        }
+        if(seq)previous=seq;
+        first=0;
+        uint64_t data=journal_advance(v,pos,list);
+        uint32_t accounted=list;
+        for(uint32_t i=1;i<num;++i){
+            rc=journal_ring_read(v,journal_advance(v,pos,16u+16u*i),entry,sizeof(entry));
+            if(rc)return rc;
+            uint64_t block=journal_u64(entry,little);
+            uint32_t bytes=journal_u32(entry+8,little),sum=journal_u32(entry+12,little);
+            if(!bytes||bytes%512u||bytes>used-accounted)return IFS_FS_CORRUPT;
+            if(block!=UINT64_MAX){
+                if(block>fs_bytes/v->journal_header_bytes)return IFS_FS_CORRUPT;
+                uint64_t at=block*v->journal_header_bytes;
+                if(at>fs_bytes||bytes>fs_bytes-at)return IFS_FS_CORRUPT;
+                uint64_t stop=at+bytes;
+                if((at<v->journal_offset+v->journal_size&&stop>v->journal_offset)||
+                   (at<info+v->block_bytes&&stop>info))return IFS_FS_CORRUPT;
+                if((flags&1u)&&sum){
+                    rc=journal_data_checksum(v,data,bytes,sum);if(rc)return rc;
+                }
+                rc=journal_add_span(v,at,data,bytes);if(rc)return rc;
+            }
+            accounted+=bytes;data=journal_advance(v,data,bytes);
+        }
+        if(accounted!=used)return IFS_FS_CORRUPT;
+        pos=journal_advance(v,pos,used);remaining-=used;
+    }
+    return pos==end?IFS_FS_OK:IFS_FS_CORRUPT;
+}
+static int journal_prepare(HfsPlusCatalogV2 *v,const uint8_t *vh)
 {
     if(!(rd32(vh+4)&(1u<<13)))return IFS_FS_OK;
     const uint64_t fs_bytes=(uint64_t)v->blocks*v->block_bytes;
     uint32_t jib=rd32(vh+12);
     if(jib>=v->blocks||fs_bytes<2048u)return IFS_FS_CORRUPT;
     uint64_t info=(uint64_t)jib*v->block_bytes;
-    if(info<1536u||info+v->block_bytes>fs_bytes-1024u||
-       !(v->bitmap[jib>>3]&(uint8_t)(0x80u>>(jib&7u))))return IFS_FS_CORRUPT;
+    if(info<1536u||info+v->block_bytes>fs_bytes-1024u)return IFS_FS_CORRUPT;
     uint8_t raw[44],jinfo[52];
     int rc=read_bytes(v->host,info,jinfo,sizeof(jinfo));if(rc)return rc;
     uint32_t flags=rd32(jinfo);
@@ -199,10 +324,7 @@ static int journal_validate_clean(HfsPlusCatalogV2 *v,const uint8_t *vh)
        size>fs_bytes-1024u-at||size%512u)return IFS_FS_CORRUPT;
     uint64_t first=at/v->block_bytes,last=(at+size-1u)/v->block_bytes;
     if(jib>=first&&jib<=last)return IFS_FS_CORRUPT;
-    for(uint64_t b=first;b<=last;++b){
-        if(v->host->cancelled&&v->host->cancelled(v->host->context))return IFS_FS_BUSY;
-        if(!(v->bitmap[b>>3]&(uint8_t)(0x80u>>(b&7u))))return IFS_FS_CORRUPT;
-    }
+    v->journalled=1;v->journal_info_block=jib;v->journal_offset=at;v->journal_size=size;
     if(!(flags&4u)){
         rc=read_bytes(v->host,at,raw,sizeof(raw));if(rc)return rc;
         int little=journal_u32(raw+4,1)==0x12345678u;
@@ -218,9 +340,33 @@ static int journal_validate_clean(HfsPlusCatalogV2 *v,const uint8_t *vh)
            start%header||end%header)return IFS_FS_CORRUPT;
         if(magic==0x4a4e4c78u&&journal_checksum_v2(raw,sizeof(raw),36)!=journal_u32(raw+36,little))
             return IFS_FS_CORRUPT;
-        if(start!=end)return IFS_FS_UNSUPPORTED; /* replay not yet implemented */
+        v->journal_header_bytes=header;
+        if(start!=end){
+            /* TN1150 forbids replay when the last writer is not known
+             * to implement this journal format. Physical replay is a
+             * separate write-path contract. */
+            if(magic!=0x4a4e4c78u||rd32(vh+8)!=0x4846534au||
+               !(v->host->capabilities&IFS_FS_HOST_READ_ONLY))return IFS_FS_UNSUPPORTED;
+            rc=journal_parse_replay(v,start,end,list,little);if(rc)return rc;
+            uint8_t after[44];
+            rc=read_bytes(v->host,at,after,sizeof(after));if(rc)return rc;
+            if(memcmp(raw,after,sizeof(raw)))return IFS_FS_BUSY;
+            v->journal_replayed=1;
+        }
     }
-    v->journalled=1;v->journal_info_block=jib;v->journal_offset=at;v->journal_size=size;
+    return IFS_FS_OK;
+}
+static int journal_validate_allocation(const HfsPlusCatalogV2 *v)
+{
+    if(!v->journalled)return IFS_FS_OK;
+    uint32_t jib=v->journal_info_block;
+    if(!(v->bitmap[jib>>3]&(uint8_t)(0x80u>>(jib&7u))))return IFS_FS_CORRUPT;
+    uint64_t first=v->journal_offset/v->block_bytes,
+             last=(v->journal_offset+v->journal_size-1u)/v->block_bytes;
+    for(uint64_t b=first;b<=last;++b){
+        if(v->host->cancelled&&v->host->cancelled(v->host->context))return IFS_FS_BUSY;
+        if(!(v->bitmap[b>>3]&(uint8_t)(0x80u>>(b&7u))))return IFS_FS_CORRUPT;
+    }
     return IFS_FS_OK;
 }
 void hfsplus_catalog_close_v2(HfsPlusCatalogV2 *v)
@@ -228,6 +374,7 @@ void hfsplus_catalog_close_v2(HfsPlusCatalogV2 *v)
     if(!v)return;
     if(v->bitmap && v->host)
         v->host->release(v->host->context,v->bitmap);
+    if(v->journal_spans&&v->host)v->host->release(v->host->context,v->journal_spans);
     memset(v,0,sizeof(*v));
 }
 int hfsplus_catalog_open_v2(const IfsFsHostRuntimeV2 *host,HfsPlusCatalogV2 *v)
@@ -254,19 +401,28 @@ int hfsplus_catalog_open_v2(const IfsFsHostRuntimeV2 *host,HfsPlusCatalogV2 *v)
         return IFS_FS_CORRUPT;
     /* A dirty journalled volume needs replay. Never read an uncommitted
      * catalogue snapshot as though it were clean. */
-    if(attrib&(1u<<11))return IFS_FS_CORRUPT; /* incomplete native mutation */
-    if((attrib&(1u<<13)) && !(attrib&(1u<<8)))
-        return IFS_FS_UNSUPPORTED;
+    if(attrib&(1u<<11))return IFS_FS_CORRUPT; /* inconsistent volume */
+    rc=journal_prepare(v,vh);if(rc)goto fail;
+    if(v->journal_replayed){
+        rc=catalog_read_bytes(v,1024u,vh,sizeof(vh));if(rc)goto fail;
+        attrib=rd32(vh+4);free_blocks=rd32(vh+48);
+        if(rd16(vh)!=sig||rd16(vh+2)!=version||
+           rd32(vh+40)!=v->block_bytes||rd32(vh+44)!=v->blocks||
+           rd32(vh+12)!=v->journal_info_block||!(attrib&(1u<<13))||
+           (attrib&(1u<<11))||rd32(vh+8)!=0x4846534au||free_blocks>v->blocks){
+            rc=IFS_FS_CORRUPT;goto fail;
+        }
+    }
+    if(v->journalled&&!(attrib&(1u<<8))&&!v->journal_replayed){rc=IFS_FS_UNSUPPORTED;goto fail;}
+    v->free_blocks=free_blocks;
     parse_fork(vh+112,&v->bitmap_fork);v->bitmap_fork.owner=6;
     parse_fork(vh+192,&v->overflow);v->overflow.owner=3;
     parse_fork(vh+272,&v->catalog);v->catalog.owner=4;
-    if(!v->bitmap_fork.length || !v->catalog.length)
-        return IFS_FS_UNSUPPORTED;
+    if(!v->bitmap_fork.length || !v->catalog.length){rc=IFS_FS_UNSUPPORTED;goto fail;}
     v->bitmap_bytes=v->blocks/8u+(v->blocks%8u!=0u);
-    if(v->bitmap_fork.length<v->bitmap_bytes)
-        return IFS_FS_CORRUPT;
+    if(v->bitmap_fork.length<v->bitmap_bytes){rc=IFS_FS_CORRUPT;goto fail;}
     v->bitmap=host->allocate(host->context,v->bitmap_bytes);
-    if(!v->bitmap)return IFS_FS_NO_MEMORY;
+    if(!v->bitmap){rc=IFS_FS_NO_MEMORY;goto fail;}
     rc=fork_read_raw(v,&v->bitmap_fork,0,v->bitmap,v->bitmap_bytes);
     if(rc!=IFS_FS_OK)goto fail;
     rc=validate_extent_allocation(v,&v->bitmap_fork);
@@ -277,7 +433,7 @@ int hfsplus_catalog_open_v2(const IfsFsHostRuntimeV2 *host,HfsPlusCatalogV2 *v)
     for(uint32_t i=0;i<v->blocks;++i)
         if(!(v->bitmap[i>>3u]&(uint8_t)(0x80u>>(i&7u))))++counted_free;
     if(counted_free!=free_blocks){rc=IFS_FS_CORRUPT;goto fail;}
-    rc=journal_validate_clean(v,vh);if(rc)goto fail;
+    rc=journal_validate_allocation(v);if(rc)goto fail;
     rc=fork_read_raw(v,&v->catalog,0,head,sizeof(head));
     if(rc!=IFS_FS_OK)goto fail;
     if(head[8]!=1u || rd16(head+10u)<1u) {
@@ -566,7 +722,7 @@ done:
 static int validate_allocation_snapshot(HfsPlusCatalogV2 *v)
 {
     uint8_t header[512];
-    int rc=read_bytes(v->host,1024u,header,sizeof(header));
+    int rc=catalog_read_bytes(v,1024u,header,sizeof(header));
     if(rc!=IFS_FS_OK)return rc;
     const uint32_t attrs=rd32(header+4u);
     if(!(attrs&(1u<<8)) || (attrs&(1u<<11)))return IFS_FS_CORRUPT;

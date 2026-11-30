@@ -16,11 +16,17 @@ typedef struct {
     HfsPlusExtentV2 extents[8];
 } HfsPlusForkV2;
 typedef struct {
+    uint64_t target,ring_offset;
+    uint32_t length;
+} HfsPlusJournalSpanV2;
+typedef struct {
     const IfsFsHostRuntimeV2 *host;
     uint32_t block_bytes, blocks, node_bytes, node_count, leaf_head;
-    uint32_t variant,journal_info_block;
+    uint32_t variant,free_blocks,journal_info_block,journal_header_bytes;
     uint64_t journal_offset,journal_size;
-    uint8_t case_sensitive,journalled;
+    HfsPlusJournalSpanV2 *journal_spans;
+    uint32_t journal_count,journal_capacity;
+    uint8_t case_sensitive,journalled,journal_replayed;
     HfsPlusForkV2 catalog, bitmap_fork,overflow;
     uint8_t *bitmap;
     uint32_t bitmap_bytes;

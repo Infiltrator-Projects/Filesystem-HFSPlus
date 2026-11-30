@@ -193,7 +193,8 @@ static int mount_volume(const IfsFsHostRuntimeV2 *host,void **volume,
     lock_registry();
     slot->token=token;
     slot->busy=0u;
-    *info=measured;
+    slot->info.free_bytes=(uint64_t)slot->catalog.free_blocks*slot->catalog.block_bytes;
+    *info=slot->info;
     *volume=(void *)token;
     unlock_registry();
     return IFS_FS_OK;

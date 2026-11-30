@@ -342,7 +342,42 @@ int main(void) {
     media[journal+36u]^=1u;
     CHECK(core->mount(&host,&volume,&info)==IFS_FS_CORRUPT && !volume);
     journal_fixture_header(journal,0,512u,5120u);
+    /* An unknown last writer must never be replayed. */
     CHECK(core->mount(&host,&volume,&info)==IFS_FS_UNSUPPORTED && !volume);
+    u32(1024u+8u,0x4846534au);
+    u32(1024u+4u,0x2000u); /* dirty journalled volume */
+    /* Two native journal block-list placements: ordinary and wrapping.
+     * The actual catalogue sector is not modified on disk. */
+    for(unsigned wrap=0;wrap<2;++wrap){
+        unsigned start=wrap?7680u:512u, data=wrap?4096u:4608u, end=data+512u;
+        journal_fixture_header(journal,0,start,end);
+        unsigned hdr=journal+start;
+        memset(media+hdr,0,32u);
+        u16(hdr,255u);u16(hdr+2u,2u);u32(hdr+4u,4608u);
+        u32(hdr+12u,3u);u32(hdr+28u,1u);
+        u64(hdr+32u,(tree+512u)/512u);u32(hdr+40u,512u);
+        memcpy(media+journal+data,media+tree+512u,512u);
+        /* Change the journalled catalogue record's UTF-16 name, leaving
+         * its genuine data fork and its home-sector record untouched. */
+        const char renamed[]="replay.img";
+        for(unsigned i=0;i<sizeof(renamed)-1;++i)
+            u16(journal+data+14u+8u+2u*i,(uint8_t)renamed[i]);
+        uint32_t cksum=0;
+        for(unsigned i=0;i<512;++i)cksum=(cksum<<8)^(cksum+media[journal+data+i]);
+        u32(hdr+44u,~cksum);cksum=0;
+        for(unsigned i=0;i<32;++i)cksum=(cksum<<8)^(cksum+media[hdr+i]);
+        u32(hdr+8u,~cksum);
+        CHECK(core->mount(&host,&volume,&info)==IFS_FS_OK);
+        char name[64],payload[6];IfsFsEntryV2 e={.structure_bytes=sizeof(e),.name=name,.name_capacity=sizeof(name)};
+        CHECK(core->stat(volume,"/kernel.img",&e)==IFS_FS_NOT_FOUND);
+        CHECK(core->stat(volume,"/replay.img",&e)==IFS_FS_OK);
+        CHECK(core->read(volume,"/replay.img",8u,payload,sizeof(payload))==IFS_FS_OK && !memcmp(payload,"KERNEL",6));
+        CHECK(core->unmount(volume)==IFS_FS_OK);
+        CHECK(media[tree+512u+14u+9u]=='k');
+        media[journal+data+100u]^=1u;
+        CHECK(core->mount(&host,&volume,&info)==IFS_FS_CORRUPT && !volume);
+    }
+    u32(1024u+4u,0x2100u);
     journal_fixture_header(journal,0,512u,512u);
     u32(jib,2u);
     CHECK(core->mount(&host,&volume,&info)==IFS_FS_UNSUPPORTED && !volume);
