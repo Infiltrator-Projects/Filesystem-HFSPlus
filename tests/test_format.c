@@ -11,12 +11,12 @@
 #include <sys/random.h>
 typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes,discards,fail_discard;
     uint64_t discard_at,discard_bytes,journal_at,journal_length;
-    unsigned journal_published,fail_home;} Media;
+    unsigned journal_published,fail_home;uint64_t base;} Media;
 static int rd(void *ctx,uint64_t at,void *p,uint32_t n)
 {
     Media *m=ctx;
     if(at%m->sector || n%m->sector || n>m->sector || at>m->bytes || n>m->bytes-at)return -1;
-    return pread(m->fd,p,n,(off_t)at)==(ssize_t)n?0:-1;
+    return pread(m->fd,p,n,(off_t)(m->base+at))==(ssize_t)n?0:-1;
 }
 static uint64_t test_get64(const uint8_t *p)
 {uint64_t n=0;for(unsigned i=0;i<8;++i)n=(n<<8)|p[i];return n;}
@@ -38,7 +38,7 @@ static int wr(void *ctx,uint64_t at,const void *p,uint32_t n)
            (at<m->journal_at||at>=m->journal_at+m->journal_length))return -1;
     }
     ++m->writes;
-    return pwrite(m->fd,p,n,(off_t)at)==(ssize_t)n?0:-1;
+    return pwrite(m->fd,p,n,(off_t)(m->base+at))==(ssize_t)n?0:-1;
 }
 static int flush(void *ctx){return fsync(((Media*)ctx)->fd);}
 /* Independent inspection of the formatter's allocation bitmap: the host
@@ -695,6 +695,58 @@ int main(int argc,char **argv)
     CHECK(core->read(mount,"/packed",7,actual,7)==IFS_FS_OK&&!memcmp(actual,"UPDATED",7));
     CHECK(core->unmount(mount)==IFS_FS_OK);
     close(cm.fd);
+    /* Format the embedded volume through an independent fixture window,
+     * then supply the entire classic-wrapper image to the HFS+ provider. */
+    for(unsigned unaligned=0;unaligned<2u;++unaligned){
+        char wrapper_path[]="/tmp/hfsplus-wrapper-XXXXXX";
+        const uint64_t inner=m.bytes,base=8192u+unaligned*512u,outer=inner+32768u;
+        Media wm={.sector=m.sector,.bytes=inner,.base=base};
+        wm.fd=mkstemp(wrapper_path);CHECK(wm.fd>=0);unlink(wrapper_path);
+        CHECK(ftruncate(wm.fd,(off_t)outer)==0);
+        IfsFsHostRuntimeV2 wh=h;wh.context=&wm;wh.volume_bytes=inner;
+        CHECK(vol->format(&wh,variant,"Wrapped",0)==IFS_FS_OK);
+        CHECK(core->mount(&wh,&mount,&info)==IFS_FS_OK);
+        CHECK(core->create(mount,"/inside",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+        CHECK(core->write(mount,"/inside",0,"embedded",8)==IFS_FS_OK);
+        IfsFsExtentV2 inner_extent={0};uint32_t got=0;
+        CHECK(map->map(mount,"/inside",0,&inner_extent,1,&got)==IFS_FS_OK&&got==1);
+        CHECK(core->unmount(mount)==IFS_FS_OK);
+        uint8_t mdb[512]={0};mdb[0]=0x42;mdb[1]=0x44;mdb[10]=0x82;
+        mdb[18]=0x80;mdb[19]=2;test_put32(mdb+20,4096);
+        mdb[29]=(uint8_t)(8u+unaligned);mdb[124]=0x48;mdb[125]=variant==5u?0x58:0x2b;
+        mdb[127]=1;mdb[128]=0x80;
+        CHECK(pwrite(wm.fd,mdb,sizeof(mdb),1024)==sizeof(mdb));
+        wm.base=0;wm.bytes=outer;wh.volume_bytes=outer;
+        IfsFsHostRuntimeV2 wrh=wh;wrh.capabilities=IFS_FS_HOST_READ_ONLY;wrh.write_at=NULL;wrh.flush=NULL;
+        CHECK(core->probe(&wrh,&detected)==IFS_FS_OK&&detected==variant);
+        CHECK(core->mount(&wrh,&mount,&info)==IFS_FS_OK&&info.total_bytes==inner);
+        CHECK(core->read(mount,"/inside",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"embedded",8));
+        IfsFsExtentV2 wrapped_extent={0};
+        CHECK(map->map(mount,"/inside",0,&wrapped_extent,1,&got)==IFS_FS_OK&&got==1);
+        CHECK(wrapped_extent.physical_offset==inner_extent.physical_offset+base);
+        IfsFsAllocationRangeV2 range[1];
+        CHECK(allocation->map(mount,0,range,1,&got)==IFS_FS_OK&&got==1&&
+              range[0].state==IFS_FS_SPACE_RESERVED&&range[0].length==base);
+        CHECK(allocation->map(mount,base,range,1,&got)==IFS_FS_OK&&got==1&&range[0].physical_offset==base);
+        CHECK(allocation->map(mount,base+inner,range,1,&got)==IFS_FS_OK&&got==1&&
+              range[0].state==IFS_FS_SPACE_RESERVED&&range[0].length==outer-base-inner);
+        CHECK(allocation->map(mount,outer,range,1,&got)==IFS_FS_END&&!got);
+        CHECK(core->unmount(mount)==IFS_FS_OK);
+        if(base%wm.sector)CHECK(core->mount(&wh,&mount,&info)==IFS_FS_UNSUPPORTED);
+        else{
+            CHECK(core->mount(&wh,&mount,&info)==IFS_FS_OK);
+            CHECK(core->write(mount,"/inside",8," write",6)==IFS_FS_OK);
+            CHECK(core->read(mount,"/inside",0,actual,14)==IFS_FS_OK&&!memcmp(actual,"embedded write",14));
+            CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+            CHECK(core->unmount(mount)==IFS_FS_OK);
+        }
+        uint8_t unchanged[512];
+        CHECK(pread(wm.fd,unchanged,sizeof(unchanged),1024)==sizeof(unchanged)&&!memcmp(unchanged,mdb,sizeof(mdb)));
+        mdb[128]=0xff;mdb[129]=0xff;
+        CHECK(pwrite(wm.fd,mdb,sizeof(mdb),1024)==sizeof(mdb));
+        CHECK(core->probe(&wrh,&detected)==IFS_FS_CORRUPT);
+        close(wm.fd);
+    }
     result=0;
 done:
     close(m.fd);dlclose(lib);

@@ -18,7 +18,7 @@ static uint32_t be32(const unsigned char *p) {
            ((uint32_t)p[2]<<8)|(uint32_t)p[3];
 }
 static int examine(const IfsFsHostRuntimeV2 *host,uint32_t *variant,
-                   IfsFsVolumeInfoV2 *details)
+                   IfsFsVolumeInfoV2 *details,uint64_t *embedded_base,uint64_t *embedded_bytes)
 {
     unsigned char header[512];
     uint16_t sig,version;
@@ -32,7 +32,28 @@ static int examine(const IfsFsHostRuntimeV2 *host,uint32_t *variant,
                                         (uint32_t)sizeof(header));
         if(rc!=IFS_FS_OK)return rc;
     }
+    uint64_t base=0,span=host->volume_bytes;
     sig=be16(header);
+    if(sig==0x4244u){
+        /* A wrapper is not an ordinary HFS filesystem. Its MDB describes
+         * a single embedded HFS Plus allocation extent in 512-byte units. */
+        uint16_t inner_sig=be16(header+124u);
+        if(inner_sig!=0x482bu&&inner_sig!=0x4858u)return IFS_FS_NOT_FOUND;
+        uint32_t unit=be32(header+20u),blocks=be16(header+18u);
+        uint32_t start=be16(header+126u),count=be16(header+128u);
+        uint64_t allocation=(uint64_t)be16(header+28u)*512u;
+        if((be16(header+10u)&0x8200u)!=0x8200u||unit<512u||unit%512u||
+           allocation<1536u||!count||start>=blocks||count>blocks-start||
+           allocation>host->volume_bytes||(uint64_t)blocks*unit>host->volume_bytes-allocation)
+            return IFS_FS_CORRUPT;
+        base=allocation+(uint64_t)start*unit;span=(uint64_t)count*unit;
+        if(span<1536u||base>host->volume_bytes||span>host->volume_bytes-base)
+            return IFS_FS_CORRUPT;
+        int rc=ifs_fs_host_read_bytes_v2(host,base+1024u,header,sizeof(header));
+        if(rc)return rc;
+        sig=be16(header);
+        if(sig!=inner_sig)return IFS_FS_CORRUPT;
+    }
     version=be16(header+2u);
     if(sig!=UINT16_C(0x482b) && sig!=UINT16_C(0x4858))
         return IFS_FS_NOT_FOUND;
@@ -47,8 +68,10 @@ static int examine(const IfsFsHostRuntimeV2 *host,uint32_t *variant,
     if(block_bytes<512u || block_bytes%512u ||
        (block_bytes&(block_bytes-1u)) ||
        !total_blocks || free_blocks>total_blocks ||
-       (uint64_t)total_blocks*block_bytes>host->volume_bytes)
+       (uint64_t)total_blocks*block_bytes>span)
         return IFS_FS_CORRUPT;
+    if(embedded_base)*embedded_base=base;
+    if(embedded_bytes)*embedded_bytes=span;
     *variant=sig==UINT16_C(0x4858)?5u:4u;
     if(details) {
         details->structure_bytes=sizeof(*details);
@@ -62,7 +85,7 @@ static int examine(const IfsFsHostRuntimeV2 *host,uint32_t *variant,
 }
 static int probe(const IfsFsHostRuntimeV2 *host, uint32_t *variant)
 {
-    return examine(host, variant, NULL);
+    return examine(host, variant, NULL,NULL,NULL);
 }
 /* Each mount owns its independent immutable format state. Opaque tokens
  * never point at reusable storage and are never recycled. */
@@ -78,7 +101,8 @@ typedef struct {
 typedef struct {
     uintptr_t token;
     unsigned busy;
-    IfsFsHostRuntimeV2 host;
+    IfsFsHostRuntimeV2 host,outer;
+    uint64_t embedded_base;
     IfsFsVolumeInfoV2 info;
     HfsPlusCatalogV2 catalog;
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
@@ -88,6 +112,73 @@ typedef struct {
     void *relocation_plan;
 #endif
 } HfsPlusSession;
+/* An embedded session retains the original privileged host and uses a
+ * bounded byte window. All callbacks that carry context are forwarded;
+ * neither the wrapper metadata nor its outer allocation is mutated. */
+static int slice_read(void *ctx,uint64_t at,void *out,uint32_t bytes)
+{
+    HfsPlusSession *s=ctx;
+    if(at>s->host.volume_bytes||bytes>s->host.volume_bytes-at)return -1;
+    return ifs_fs_host_read_bytes_v2(&s->outer,s->embedded_base+at,out,bytes);
+}
+static int slice_write(void *ctx,uint64_t at,const void *data,uint32_t bytes)
+{
+    HfsPlusSession *s=ctx;
+    if(at>s->host.volume_bytes||bytes>s->host.volume_bytes-at)return -1;
+    return ifs_fs_host_write_bytes_v2(&s->outer,s->embedded_base+at,data,bytes);
+}
+static int slice_flush(void *ctx)
+{HfsPlusSession *s=ctx;return s->outer.flush(s->outer.context);}
+static int slice_discard(void *ctx,uint64_t at,uint64_t bytes)
+{
+    HfsPlusSession *s=ctx;
+    if(at>s->host.volume_bytes||bytes>s->host.volume_bytes-at)return -1;
+    return s->outer.discard(s->outer.context,s->embedded_base+at,bytes);
+}
+static void *slice_allocate(void *ctx,size_t bytes)
+{HfsPlusSession *s=ctx;return s->outer.allocate(s->outer.context,bytes);}
+static void slice_release(void *ctx,void *p)
+{HfsPlusSession *s=ctx;s->outer.release(s->outer.context,p);}
+static void *slice_create_lock(void *ctx)
+{HfsPlusSession *s=ctx;return s->outer.create_lock(s->outer.context);}
+static void slice_destroy_lock(void *ctx,void *p)
+{HfsPlusSession *s=ctx;s->outer.destroy_lock(s->outer.context,p);}
+static void slice_lock(void *ctx,void *p)
+{HfsPlusSession *s=ctx;s->outer.lock(s->outer.context,p);}
+static void slice_unlock(void *ctx,void *p)
+{HfsPlusSession *s=ctx;s->outer.unlock(s->outer.context,p);}
+static uint64_t slice_monotonic(void *ctx)
+{HfsPlusSession *s=ctx;return s->outer.monotonic_ns(s->outer.context);}
+static uint64_t slice_realtime(void *ctx)
+{HfsPlusSession *s=ctx;return s->outer.realtime_ns(s->outer.context);}
+static int slice_cancelled(void *ctx)
+{HfsPlusSession *s=ctx;return s->outer.cancelled(s->outer.context);}
+static void slice_log(void *ctx,uint32_t severity,const char *message)
+{HfsPlusSession *s=ctx;s->outer.log(s->outer.context,severity,message);}
+static int slice_random(void *ctx,void *out,uint32_t bytes)
+{HfsPlusSession *s=ctx;return s->outer.random_bytes(s->outer.context,out,bytes);}
+static void make_slice(HfsPlusSession *s,uint64_t base,uint64_t span)
+{
+    s->embedded_base=base;
+    s->outer=s->host;
+    IfsFsHostRuntimeV2 *h=&s->host;
+    h->context=s;h->volume_bytes=span;
+    if(base%h->logical_sector_bytes||span%h->logical_sector_bytes)
+        h->logical_sector_bytes=512u; /* read-only, outer host handles bounce reads */
+    h->read_at=slice_read;h->allocate=slice_allocate;h->release=slice_release;
+    if(h->write_at)h->write_at=slice_write;
+    if(h->flush)h->flush=slice_flush;
+    if(h->discard){
+        if(base%h->physical_sector_bytes||span%h->physical_sector_bytes){
+            h->discard=NULL;h->capabilities&=~IFS_FS_HOST_DISCARD;
+        }else h->discard=slice_discard;
+    }
+    if(h->create_lock){h->create_lock=slice_create_lock;h->destroy_lock=slice_destroy_lock;h->lock=slice_lock;h->unlock=slice_unlock;}
+    if(h->monotonic_ns){h->monotonic_ns=slice_monotonic;h->realtime_ns=slice_realtime;}
+    if(h->cancelled)h->cancelled=slice_cancelled;
+    if(h->log)h->log=slice_log;
+    if(h->structure_bytes>=IFS_FS_HOST_V2_ENTROPY_BYTES&&h->random_bytes)h->random_bytes=slice_random;
+}
 static HfsPlusSession sessions[HFSPLUS_MAX_SESSIONS];
 static uintptr_t token_sequence;
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
@@ -147,8 +238,11 @@ static int mount_volume(const IfsFsHostRuntimeV2 *host,void **volume,
     if(writable && (!(host->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
                    !(host->capabilities&IFS_FS_HOST_DURABLE)))return IFS_FS_ACCESS;
 #endif
-    int rc=examine(host,&variant,&measured);
+    uint64_t base=0,span=0;
+    int rc=examine(host,&variant,&measured,&base,&span);
     if (rc!=IFS_FS_OK) return rc;
+    /* A write transaction may not split an outer atomic logical sector. */
+    if(writable&&base&&(base%host->logical_sector_bytes||span%host->logical_sector_bytes))return IFS_FS_UNSUPPORTED;
     lock_registry();
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     if(formatting){unlock_registry();return IFS_FS_BUSY;}
@@ -172,6 +266,8 @@ static int mount_volume(const IfsFsHostRuntimeV2 *host,void **volume,
                   host->structure_bytes:sizeof(slot->host);
     memcpy(&slot->host,host,copied);
     slot->host.structure_bytes=(uint32_t)copied;
+    slot->embedded_base=0;slot->outer=(IfsFsHostRuntimeV2){0};
+    if(base)make_slice(slot,base,span);
     slot->info=measured;
     rc=hfsplus_catalog_open_v2(&slot->host,&slot->catalog);
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
@@ -266,8 +362,11 @@ static int map_file(void *volume,const char *path,uint64_t first,
     HfsPlusSession *slot;
     int rc=acquire_mount(volume,&slot);
     if(rc!=IFS_FS_OK)return rc;
-    return release_mount(slot,hfsplus_catalog_map_v2(&slot->catalog,path,
-                         first,out,capacity,count));
+    rc=hfsplus_catalog_map_v2(&slot->catalog,path,first,out,capacity,count);
+    if(!rc&&slot->embedded_base)
+        for(uint32_t i=0;i<*count;++i)
+            if(!(out[i].flags&IFS_FS_EXTENT_HOLE))out[i].physical_offset+=slot->embedded_base;
+    return release_mount(slot,rc);
 }
 static int map_allocation(void *volume,uint64_t first,
                           IfsFsAllocationRangeV2 *out,uint32_t capacity,
@@ -278,6 +377,20 @@ static int map_allocation(void *volume,uint64_t first,
     HfsPlusSession *slot;
     int rc=acquire_mount(volume,&slot);
     if(rc!=IFS_FS_OK)return rc;
+    if(slot->embedded_base){
+        uint64_t base=slot->embedded_base,end=base+slot->host.volume_bytes;
+        if(!out||!capacity||first>slot->outer.volume_bytes)
+            return release_mount(slot,IFS_FS_INVALID);
+        if(first==slot->outer.volume_bytes)return release_mount(slot,IFS_FS_END);
+        if(first<base||first>=end){
+            uint64_t limit=first<base?base:slot->outer.volume_bytes;
+            out[0]=(IfsFsAllocationRangeV2){.physical_offset=first,.length=limit-first,.state=IFS_FS_SPACE_RESERVED};
+            *count=1u;return release_mount(slot,IFS_FS_OK);
+        }
+        rc=hfsplus_allocation_map_v2(&slot->catalog,first-base,out,capacity,count);
+        if(!rc)for(uint32_t i=0;i<*count;++i)out[i].physical_offset+=base;
+        return release_mount(slot,rc);
+    }
     return release_mount(slot,hfsplus_allocation_map_v2(&slot->catalog,
                          first,out,capacity,count));
 }
@@ -897,7 +1010,20 @@ static int scrub_volume(void *volume,uint32_t flags,uint64_t *errors)
 static int trim_volume(void *volume,uint64_t offset,uint64_t length)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
-    return rc?rc:release_mount(slot,hfsplus_catalog_trim_v2(&slot->catalog,offset,length));
+    if(rc)return rc;
+    if(slot->embedded_base){
+        uint64_t base=slot->embedded_base,end=base+slot->host.volume_bytes;
+        if(!length||offset>slot->outer.volume_bytes||length>slot->outer.volume_bytes-offset)
+            return release_mount(slot,IFS_FS_INVALID);
+        if(slot->host.capabilities&IFS_FS_HOST_READ_ONLY)return release_mount(slot,IFS_FS_ACCESS);
+        if(!slot->host.discard)return release_mount(slot,IFS_FS_UNSUPPORTED);
+        uint64_t limit=offset+length;
+        if(limit<=base||offset>=end)return release_mount(slot,IFS_FS_OK);
+        if(offset<base)offset=base;
+        if(limit>end)limit=end;
+        offset-=base;length=limit-base-offset;
+    }
+    return release_mount(slot,hfsplus_catalog_trim_v2(&slot->catalog,offset,length));
 }
 static int sync_volume(void *volume)
 {
