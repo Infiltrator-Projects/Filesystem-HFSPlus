@@ -11,7 +11,7 @@ set(INFILTRATR_COMMON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(INFILTRATR_COMMON_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(infiltratr_common
   GIT_REPOSITORY https://github.com/Infiltrator-Projects/Libraries.git
-  GIT_TAG 965e5d191a6f7d078f5d07218dbaabfb00fa1a20)
+  GIT_TAG 5be5da90488d748a2375b2a850236724e3b4ca76)
 FetchContent_MakeAvailable(infiltratr_common)
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"

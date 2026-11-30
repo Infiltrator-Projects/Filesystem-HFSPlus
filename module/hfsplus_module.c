@@ -516,16 +516,32 @@ static const IfsFsMetadataOpsV2 metadata_ops={
     ,.set=metadata_set
 #endif
 };
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+static int set_volume_label(void *volume,const char *label)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    return rc?rc:refresh_mutation(slot,hfsplus_catalog_set_label_v2(&slot->catalog,label));
+}
+static int sync_volume(void *volume)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    if(rc)return rc;
+    if(slot->catalog.mutation_fault)rc=IFS_FS_IO_ERROR;
+    else if(!(slot->host.capabilities&IFS_FS_HOST_READ_ONLY))
+        rc=slot->host.flush&&slot->host.flush(slot->host.context)==0?IFS_FS_OK:IFS_FS_IO_ERROR;
+    return release_mount(slot,rc);
+}
+#endif
 static const IfsFsVolumeOpsV2 volume_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsVolumeOpsV2),
              IFS_FS_GROUP_VOLUME,0u,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_VOLUME_FORMAT
+             |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_SYNC
 #endif
     },
     .query=query_volume,.label=volume_label
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.format=format_volume
+    ,.format=format_volume,.set_label=set_volume_label,.sync=sync_volume
 #endif
 };
 static const IfsFsGroupHeaderV2 *query(

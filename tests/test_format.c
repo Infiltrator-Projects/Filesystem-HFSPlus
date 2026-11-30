@@ -90,7 +90,7 @@ int main(int argc,char **argv)
           info.free_bytes==m.bytes-8u*4096u);
     char label[128],tiny[2]={'X','X'};
     uint32_t label_bytes=UINT32_MAX;
-    CHECK(vol->label && !vol->set_label &&
+    CHECK(vol->label && vol->set_label && vol->sync &&
           vol->label(mount,label,sizeof(label),&label_bytes)==IFS_FS_OK &&
           label_bytes==9u && !strcmp(label,"NativeHFS"));
     CHECK(vol->label(mount,tiny,sizeof(tiny),&label_bytes)==IFS_FS_NO_SPACE &&
@@ -107,6 +107,10 @@ int main(int argc,char **argv)
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
     CHECK(core->create && core->write);
     CHECK(meta->set);
+    CHECK(vol->set_label(mount,"RenamedHFS")==IFS_FS_OK);
+    CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==IFS_FS_OK && !strcmp(label,"RenamedHFS"));
+    CHECK(vol->set_label(mount,"")==IFS_FS_INVALID);
+    CHECK(vol->sync(mount)==IFS_FS_OK);
     IfsFsMetadataV2 change={.structure_bytes=sizeof(change),
         .mask=IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP|IFS_FS_METADATA_MODIFIED,
         .mode=0700u,.owner=123u,.group=456u,.modified_ns=1700000000000000000LL};
@@ -137,6 +141,8 @@ int main(int argc,char **argv)
           metadata.owner==123u && metadata.group==456u &&
           metadata.modified_ns==1700000000000000000LL);
     CHECK(meta->set(mount,"/",&change)==IFS_FS_ACCESS);
+    CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==IFS_FS_OK && !strcmp(label,"RenamedHFS"));
+    CHECK(vol->set_label(mount,"Denied")==IFS_FS_ACCESS);
     const IfsFsDefragOpsV2 *map=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
     CHECK(map && map->map);
     const IfsFsAllocationOpsV2 *allocation=(const void*)

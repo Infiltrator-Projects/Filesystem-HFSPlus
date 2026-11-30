@@ -590,6 +590,29 @@ static int hp_metadata(HpTxn *x,const char *path,const IfsFsMetadataV2 *m)
     }
     return IFS_FS_OK;
 }
+/* Rename the root catalogue key and its mandatory folder thread
+ * together; the volume name is not a volume-header string. */
+static int hp_label(HpTxn *x,const char *label)
+{
+    uint8_t name[510];uint16_t n=0;size_t len=0;
+    if(!label||!label[0])return IFS_FS_INVALID;
+    while(label[len]){if(len>=1020u)return IFS_FS_NO_SPACE;++len;}
+    int rc=hp_name_encode(label,len,name,&n);
+    if(rc)return rc;
+    HpRec *root=hp_byid(x,2);
+    if(!root||rd16(hp_value(root))!=1||rd32(root->raw+2)!=1)return IFS_FS_CORRUPT;
+    if((rd16(hp_value(root)+2)&1u)||(hp_value(root)[40]&2u)||(hp_value(root)[41]&2u))return IFS_FS_ACCESS;
+    HpRec rec={0};uint32_t key=hp_makekey(rec.raw,1,name,n);rec.len=key+88u;
+    memcpy(rec.raw+key,hp_value(root),88u);
+    for(uint32_t i=0;i<x->cat.n;){
+        HpRec *a=&x->cat.r[i];
+        if(hp_id(a)==2||(!rd16(a->raw+6)&&rd32(a->raw+2)==2))hp_delete(&x->cat,i);
+        else ++i;
+    }
+    rc=hp_insert(x,&x->cat,&rec,1);
+    if(!rc)rc=hp_thread(x,2,1,name,n,1);
+    return rc;
+}
 static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,unsigned op,uint64_t off,const void *data,uint32_t bytes)
 {
     if(!v||!v->host)return IFS_FS_INVALID;
@@ -604,6 +627,7 @@ static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,u
         else if(op==5)rc=hp_data(x,path,1,off,data,bytes,0);
         else if(op==6)rc=hp_data(x,path,1,off,NULL,0,1);
         else if(op==7)rc=hp_metadata(x,path,data);
+        else if(op==8)rc=hp_label(x,path);
         else rc=IFS_FS_INVALID;
         if(!rc)rc=hp_commit(x);
     }
@@ -633,3 +657,6 @@ int hfsplus_catalog_set_metadata_v2(HfsPlusCatalogV2 *v,const char *p,const IfsF
     if(!p||!m||m->structure_bytes<sizeof(*m)||!m->mask||(m->mask&~allowed))return IFS_FS_INVALID;
     return hp_operation(v,p,NULL,7,0,m,0);
 }
+
+int hfsplus_catalog_set_label_v2(HfsPlusCatalogV2 *v,const char *label)
+{return hp_operation(v,label,NULL,8,0,NULL,0);}

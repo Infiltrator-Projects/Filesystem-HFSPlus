@@ -130,7 +130,7 @@ int main(void) {
            IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME|IFS_FS_CORE_TRUNCATE));
     CHECK(core->stat && core->directory_entry && core->read);
     CHECK(core->probe && core->mount && core->unmount && core->create && core->write);
-    CHECK(ops && ops->header.capabilities==(IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_GET) &&
+    CHECK(ops && ops->header.capabilities==(IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_SYNC) &&
           ops->query && ops->format && !ops->repair);
     const IfsFsDefragOpsV2 *map=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
     CHECK(map && map->header.capabilities==IFS_FS_DEFRAG_MAP && map->map);
@@ -173,7 +173,9 @@ int main(void) {
     stale=volume;
     const IfsFsMetadataOpsV2 *meta=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_METADATA);
     IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata)};
-    CHECK(meta && meta->get && !meta->set && ops->label && !ops->set_label);
+    CHECK(meta && meta->get && meta->set && ops->label && ops->set_label && ops->sync);
+    CHECK(ops->set_label(volume,"Denied")==IFS_FS_ACCESS);
+    CHECK(ops->sync(volume)==IFS_FS_OK);
     CHECK(meta->get(volume,"/kernel.img",&metadata)==IFS_FS_OK &&
           metadata.mode==0100644u && metadata.owner==123456u && metadata.group==654321u);
     CHECK(meta->get(volume,"/Boot",&metadata)==IFS_FS_OK && metadata.mode==0040755u);

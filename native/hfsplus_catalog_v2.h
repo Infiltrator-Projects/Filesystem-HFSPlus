@@ -38,6 +38,7 @@ int hfsplus_allocation_map_v2(HfsPlusCatalogV2 *,uint64_t,IfsFsAllocationRangeV2
                              uint32_t,uint32_t *);
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
 int hfsplus_catalog_mutable_v2(HfsPlusCatalogV2 *);
+int hfsplus_catalog_set_label_v2(HfsPlusCatalogV2 *,const char *);
 int hfsplus_catalog_set_metadata_v2(HfsPlusCatalogV2 *,const char *,const IfsFsMetadataV2 *);
 int hfsplus_catalog_create_v2(HfsPlusCatalogV2 *,const char *,uint32_t);
 int hfsplus_catalog_append_v2(HfsPlusCatalogV2 *,const char *,uint64_t,const void *,uint32_t);
