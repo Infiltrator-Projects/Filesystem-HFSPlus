@@ -497,9 +497,24 @@ static int metadata_get(void *volume,const char *path,IfsFsMetadataV2 *out)
     if(rc!=IFS_FS_OK)return rc;
     return release_mount(slot,hfsplus_catalog_metadata_v2(&slot->catalog,path,out));
 }
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+static int metadata_set(void *volume,const char *path,const IfsFsMetadataV2 *m)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    return rc?rc:refresh_mutation(slot,hfsplus_catalog_set_metadata_v2(&slot->catalog,path,m));
+}
+#endif
 static const IfsFsMetadataOpsV2 metadata_ops={
-    .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,IFS_FS_META_GET_MODE},
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
+             IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+             |IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES
+#endif
+    },
     .get=metadata_get
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+    ,.set=metadata_set
+#endif
 };
 static const IfsFsVolumeOpsV2 volume_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsVolumeOpsV2),

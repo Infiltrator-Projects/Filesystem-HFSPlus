@@ -98,13 +98,26 @@ int main(int argc,char **argv)
     const IfsFsMetadataOpsV2 *meta=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_METADATA);
     IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata)};
     CHECK(meta && meta->get && meta->get(mount,"/",&metadata)==IFS_FS_OK &&
-          metadata.mode==0040755u && !metadata.owner && !metadata.group);
+          metadata.mode==0040755u && !metadata.owner && !metadata.group &&
+          (metadata.mask&IFS_FS_METADATA_MODE) && (metadata.mask&IFS_FS_METADATA_CREATED));
     CHECK(core->stat(mount,"/",&entry)==IFS_FS_OK && entry.type==IFS_FS_ENTRY_DIRECTORY);
     CHECK(core->directory_entry(mount,"/",0u,&entry)==IFS_FS_END);
     CHECK(vol->format(&h,variant,"NativeHFS",0u)==IFS_FS_BUSY);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
     CHECK(core->create && core->write);
+    CHECK(meta->set);
+    IfsFsMetadataV2 change={.structure_bytes=sizeof(change),
+        .mask=IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP|IFS_FS_METADATA_MODIFIED,
+        .mode=0700u,.owner=123u,.group=456u,.modified_ns=1700000000000000000LL};
+    CHECK(meta->set(mount,"/",&change)==IFS_FS_OK);
+    CHECK(meta->get(mount,"/",&metadata)==IFS_FS_OK &&
+          metadata.mode==0040700u && metadata.owner==123u && metadata.group==456u &&
+          metadata.modified_ns==change.modified_ns);
+    change.mask=IFS_FS_METADATA_MODE;change.mode=0100644u;
+    CHECK(meta->set(mount,"/",&change)==IFS_FS_INVALID);
+    change.mask=IFS_FS_METADATA_MODIFIED;change.modified_ns=INT64_MAX;
+    CHECK(meta->set(mount,"/",&change)==IFS_FS_INVALID);
     char path[32];uint8_t payload[4096],actual[4096];
     for(unsigned i=0u;i<16u;++i) {
         snprintf(path,sizeof(path),"/test%02u.bin",i);
@@ -120,6 +133,10 @@ int main(int argc,char **argv)
         }
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK && mount);
+    CHECK(meta->get(mount,"/",&metadata)==IFS_FS_OK && metadata.mode==0040700u &&
+          metadata.owner==123u && metadata.group==456u &&
+          metadata.modified_ns==1700000000000000000LL);
+    CHECK(meta->set(mount,"/",&change)==IFS_FS_ACCESS);
     const IfsFsDefragOpsV2 *map=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
     CHECK(map && map->map);
     const IfsFsAllocationOpsV2 *allocation=(const void*)

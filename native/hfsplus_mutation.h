@@ -551,6 +551,45 @@ static int hp_data_rec(HpTxn *x,HpRec *r,unsigned resource,uint64_t offset,const
 }
 static int hp_data(HpTxn *x,const char *path,unsigned resource,uint64_t offset,const void *data,uint32_t bytes,int trunc)
 {uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;int rc=hp_path(x,path,0,&parent,name,&n,&r);return rc?rc:hp_data_rec(x,r,resource,offset,data,bytes,trunc);}
+/* Native HFS+ timestamps are unsigned seconds since 1904-01-01.
+ * Reject nonrepresentable values instead of wrapping the disk field. */
+static int hp_metadata_time(int64_t ns,uint32_t *out)
+{
+    int64_t sec=ns/1000000000LL;
+    if(ns<0&&ns%1000000000LL)--sec;
+    sec+=2082844800LL;
+    if(sec<0||sec>UINT32_MAX)return IFS_FS_INVALID;
+    *out=(uint32_t)sec;return IFS_FS_OK;
+}
+static int hp_metadata(HpTxn *x,const char *path,const IfsFsMetadataV2 *m)
+{
+    uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r=NULL;
+    int rc=IFS_FS_OK;
+    if(path&&path[0]=='/'&&!path[1])r=hp_byid(x,2);
+    else rc=hp_path(x,path,0,&parent,name,&n,&r);
+    if(rc)return rc;
+    if(!r)return IFS_FS_CORRUPT;
+    uint8_t *d=hp_value(r);uint16_t type=rd16(d);
+    if(type!=1&&type!=2)return IFS_FS_CORRUPT;
+    if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
+    if(m->mask&IFS_FS_METADATA_MODE){
+        uint32_t original=rd16(d+42),kind=original&0170000u;
+        if(!kind)kind=type==1?0040000u:0100000u;
+        if(m->mode>0177777u||((m->mode&0170000u)&&(m->mode&0170000u)!=kind))
+            return IFS_FS_INVALID;
+        hp16(d+42,kind|(m->mode&07777u));
+    }
+    if(m->mask&IFS_FS_METADATA_OWNER)hp32(d+32,m->owner);
+    if(m->mask&IFS_FS_METADATA_GROUP)hp32(d+36,m->group);
+    const uint32_t bits[]={IFS_FS_METADATA_CREATED,IFS_FS_METADATA_MODIFIED,
+                          IFS_FS_METADATA_CHANGED,IFS_FS_METADATA_ACCESSED};
+    const int64_t values[]={m->created_ns,m->modified_ns,m->changed_ns,m->accessed_ns};
+    for(unsigned i=0;i<4;++i)if(m->mask&bits[i]){
+        uint32_t stamp;rc=hp_metadata_time(values[i],&stamp);if(rc)return rc;
+        hp32(d+12+4*i,stamp);
+    }
+    return IFS_FS_OK;
+}
 static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,unsigned op,uint64_t off,const void *data,uint32_t bytes)
 {
     if(!v||!v->host)return IFS_FS_INVALID;
@@ -564,6 +603,7 @@ static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,u
         else if(op==4)rc=hp_rename(x,path,other);
         else if(op==5)rc=hp_data(x,path,1,off,data,bytes,0);
         else if(op==6)rc=hp_data(x,path,1,off,NULL,0,1);
+        else if(op==7)rc=hp_metadata(x,path,data);
         else rc=IFS_FS_INVALID;
         if(!rc)rc=hp_commit(x);
     }
@@ -584,3 +624,12 @@ int hfsplus_catalog_rename_v2(HfsPlusCatalogV2 *v,const char *a,const char *b){r
 int hfsplus_catalog_resource_write_v2(HfsPlusCatalogV2 *v,const char *p,uint64_t at,const void *d,uint32_t n)
 {if(!d&&n)return IFS_FS_INVALID;return hp_operation(v,p,NULL,5,at,d,n);}
 int hfsplus_catalog_resource_truncate_v2(HfsPlusCatalogV2 *v,const char *p,uint64_t n){return hp_operation(v,p,NULL,6,n,NULL,0);}
+
+int hfsplus_catalog_set_metadata_v2(HfsPlusCatalogV2 *v,const char *p,const IfsFsMetadataV2 *m)
+{
+    const uint32_t allowed=IFS_FS_METADATA_CREATED|IFS_FS_METADATA_MODIFIED|
+        IFS_FS_METADATA_CHANGED|IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_MODE|
+        IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP;
+    if(!p||!m||m->structure_bytes<sizeof(*m)||!m->mask||(m->mask&~allowed))return IFS_FS_INVALID;
+    return hp_operation(v,p,NULL,7,0,m,0);
+}

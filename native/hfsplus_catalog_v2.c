@@ -244,7 +244,7 @@ fail:
     return rc;
 }
 typedef struct {
-    uint32_t parent,id,owner,group;
+    uint32_t parent,id,owner,group,created,modified,accessed,changed;
     uint16_t mode,utf16_length;
     uint8_t utf16[510];
     uint32_t type;
@@ -297,6 +297,8 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
         /* HFSPlusBSDInfo at offset 32 in both file and folder records. */
         e->owner=rd32(data+32u);e->group=rd32(data+36u);
         e->mode=rd16(data+42u);
+        e->created=rd32(data+12u);e->modified=rd32(data+16u);
+        e->changed=rd32(data+20u);e->accessed=rd32(data+24u);
     }
     return IFS_FS_OK;
 }
@@ -619,9 +621,16 @@ int hfsplus_catalog_metadata_v2(const HfsPlusCatalogV2 *v,const char *path,IfsFs
     if(rc!=IFS_FS_OK)return rc;
     /* An unset BSD mode is not a real POSIX mode. Do not fabricate one
      * for older Mac OS-created records. */
-    if(!record.mode)return IFS_FS_UNSUPPORTED;
-    *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),.mask=IFS_FS_META_GET_MODE,
-        .mode=record.mode,.owner=record.owner,.group=record.group};
+    *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),
+        .mask=IFS_FS_METADATA_CREATED|IFS_FS_METADATA_MODIFIED|IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_CHANGED,
+        .created_ns=((int64_t)record.created-2082844800LL)*1000000000LL,
+        .modified_ns=((int64_t)record.modified-2082844800LL)*1000000000LL,
+        .accessed_ns=((int64_t)record.accessed-2082844800LL)*1000000000LL,
+        .changed_ns=((int64_t)record.changed-2082844800LL)*1000000000LL};
+    if(record.mode){
+        out->mask|=IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP;
+        out->mode=record.mode;out->owner=record.owner;out->group=record.group;
+    }
     return IFS_FS_OK;
 }
 int hfsplus_catalog_stat_v2(const HfsPlusCatalogV2 *v,const char *path,
