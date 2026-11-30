@@ -342,6 +342,17 @@ int main(int argc,char **argv)
     CHECK(core->write(mount,"/target/moved/f001",0,"new",3u)==IFS_FS_OK);
     CHECK(core->create(mount,"/target/caf\xc3\xa9",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->stat(mount,"/target/cafe\xcc\x81",&entry)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/a\xcc\x80\xcc\xa3",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/target/a\xcc\xa3\xcc\x80",&entry)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/a\xcc\xa3\xcc\x80",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
+    CHECK(core->create(mount,"/target/\xe1\xbe\x82",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/target/\xce\xb1\xcc\x93\xcc\x80\xcd\x85",&entry)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/\xc8\x98",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/target/S\xcc\xa6",&entry)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/\xce\x86",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/target/\xce\x91\xcc\x81",&entry)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/\xd3\x94",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->create(mount,"/target/\xc3\x86",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(meta->symlink&&meta->readlink);
     CHECK(meta->symlink(mount,"/target/link","../missing")==IFS_FS_OK);
     CHECK(meta->symlink(mount,"/target/link","/different")==IFS_FS_EXISTS);
