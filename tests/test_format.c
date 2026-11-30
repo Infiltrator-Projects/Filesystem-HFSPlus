@@ -634,7 +634,7 @@ int main(int argc,char **argv)
     CHECK(meta->set_xattr(mount,"/packed","user.keep","keep",4,0)==IFS_FS_OK);
     CHECK(core->write(mount,"/packed",7,"UPDATED",7)==IFS_FS_OK);
     CHECK(core->stat(mount,"/packed",&entry)==IFS_FS_OK&&entry.size_bytes==2800u);
-    CHECK(core->read(mount,"/packed",0,actual,28)==IFS_FS_OK&&!memcmp(actual,"Native UPDATEDed HFS Plus. ",28));
+    CHECK(core->read(mount,"/packed",0,actual,28)==IFS_FS_OK&&!memcmp(actual,"Native UPDATEDsed HFS Plus. ",28));
     CHECK(meta->get_xattr(mount,"/packed","com.apple.decmpfs",NULL,0,&attr_bytes)==IFS_FS_NOT_FOUND);
     CHECK(meta->get_xattr(mount,"/packed","user.keep",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK&&attr_bytes==4&&!memcmp(actual,"keep",4));
     CHECK(core->write(mount,"/forked",65534u,"XYZ",3)==IFS_FS_OK);
