@@ -916,11 +916,124 @@ static int hp_commit(HpTxn *x)
     }
     return hp_reload_commit(x);
 }
+static int hp_check_namespace(HpTxn *x);
+static int hp_resize_extent(HpTxn *x,HpFork *f,uint32_t start,uint32_t count,uint32_t max)
+{
+    if(!count)return IFS_FS_OK;
+    if(f->n&&f->e[f->n-1u].start+f->e[f->n-1u].count==start){
+        f->e[f->n-1u].count+=count;return IFS_FS_OK;
+    }
+    if(f->n>=max)return IFS_FS_NO_SPACE;
+    int rc=hp_reserve(x,(void **)&f->e,&f->cap,f->n+1u,sizeof(*f->e));
+    if(!rc)f->e[f->n++]=(HfsPlusExtentV2){start,count};
+    return rc;
+}
+/* Retain the part of each extent that already fits. Copy every removed
+ * allocation block into a confirmed-free lower block before publishing
+ * any changed extent descriptors. Source blocks remain readable until
+ * the atomic journal or staged non-journalled commit. */
+static int hp_evict_fork(HpTxn *x,HpFork *f,uint32_t limit,uint32_t max,int *changed)
+{
+    *changed=0;
+    for(uint32_t i=0;i<f->n;++i)
+        if(f->e[i].start+f->e[i].count>limit){*changed=1;break;}
+    if(!*changed)return IFS_FS_OK;
+    uint8_t *data=hp_alloc(x,x->unit);
+    if(!data)return IFS_FS_NO_MEMORY;
+    HpFork next={.blocks=f->blocks,.size=f->size,.clump=f->clump};
+    uint32_t cursor=0;int rc=IFS_FS_OK;
+    for(uint32_t i=0;i<f->n&&!rc;++i){
+        uint32_t start=f->e[i].start,count=f->e[i].count;
+        uint32_t kept=start<limit?limit-start:0;
+        if(kept>count)kept=count;
+        rc=hp_resize_extent(x,&next,start,kept,max);
+        for(uint32_t j=kept;j<count&&!rc;++j){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+            while(cursor<limit&&!hp_available(x,cursor)){
+                ++cursor;
+                if(!(cursor&4095u)&&hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+            }
+            if(rc)break;
+            if(cursor==limit){rc=IFS_FS_NO_SPACE;break;}
+            rc=hp_read(x,(uint64_t)(start+j)*x->unit,data,x->unit);
+            if(!rc)rc=hp_stage(x,(uint64_t)cursor*x->unit,data,x->unit);
+            if(!rc)rc=hp_resize_extent(x,&next,cursor,1,max);
+            if(!rc){hp_set(x->map,cursor++,1);hp_set(x->map,start+j,0);}
+        }
+    }
+    hp_free(x,data);
+    if(!rc){hp_fork_free(x,f);*f=next;memset(&next,0,sizeof(next));}
+    hp_fork_free(x,&next);return rc;
+}
+/* A fork-valued attribute owns its continuation keys in the attributes
+ * tree. Rewrite those records without deleting the newly relocated
+ * allocation or changing the attribute's data or logical length. */
+static int hp_resize_attr_fork(HpTxn *x,uint32_t at,HpFork *f,uint32_t *next_at)
+{
+    uint8_t key[268];uint32_t k=2u+rd16(x->attrs.r[at].raw);
+    if(k>sizeof(key))return IFS_FS_CORRUPT;
+    memcpy(key,x->attrs.r[at].raw,k);
+    uint32_t end=hp_attr_group_end(x,at);
+    while(end>at){hp_attr_delete(x,at);--end;}
+    uint32_t logical=0;int rc=IFS_FS_OK;
+    for(uint32_t i=0;i<f->n&&!rc;){
+        uint8_t rec[356]={0};memcpy(rec,key,k);
+        uint8_t *d=rec+k,*ext;uint32_t total;
+        if(!i){
+            hp32(d,0x20u);hp64(d+8,f->size);hp32(d+16,f->clump);hp32(d+20,f->blocks);
+            ext=d+24;total=k+88u;
+        }else{
+            hp32(rec+8,logical);hp32(d,0x30u);ext=d+8;total=k+72u;
+        }
+        for(unsigned j=0;j<8u&&i<f->n;++j,++i){
+            hp32(ext+8*j,f->e[i].start);hp32(ext+8*j+4,f->e[i].count);logical+=f->e[i].count;
+        }
+        rc=hp_attr_add(x,at++,rec,total);
+    }
+    if(!rc&&logical!=f->blocks)rc=IFS_FS_CORRUPT;
+    if(!rc){*next_at=at;x->attr_dirty=1;}
+    return rc;
+}
+static int hp_resize_evacuate(HpTxn *x,uint32_t limit)
+{
+    int rc=IFS_FS_OK,changed=0;
+    /* The volume header contains the five native special-file forks.
+     * The extents file must remain bootstrappable from eight descriptors. */
+    HpFork *special[]={&x->bf,&x->ef,&x->cf,&x->af,&x->sf};
+    const uint32_t ids[]={6,3,4,8,7};
+    for(unsigned i=0;i<5u&&!rc;++i){
+        rc=hp_evict_fork(x,special[i],limit,i==1u?8u:x->blocks,&changed);
+        if(!rc&&changed)rc=hp_putfork(x,ids[i],0,x->vh+112+80*i,special[i]);
+    }
+    for(uint32_t i=0;i<x->cat.n&&!rc;++i){
+        HpRec *r=&x->cat.r[i];uint8_t *d=hp_value(r);
+        if(rd16(d)!=2||hp_journal_reserved(x,r))continue;
+        for(unsigned k=0;k<2u&&!rc;++k){
+            HpFork f={0};uint8_t *raw=d+(k?168:88);
+            rc=hp_getfork(x,hp_id(r),k?255u:0u,raw,&f);
+            if(!rc)rc=hp_evict_fork(x,&f,limit,x->blocks,&changed);
+            if(!rc&&changed)rc=hp_putfork(x,hp_id(r),k?255u:0u,raw,&f);
+            hp_fork_free(x,&f);
+        }
+    }
+    for(uint32_t i=0;i<x->attrs.n&&!rc;){
+        uint32_t next=hp_attr_group_end(x,i);
+        uint8_t *r=x->attrs.r[i].raw,*d=r+2u+rd16(r);
+        if(rd32(d)==0x20u){
+            HpFork f={0};rc=hp_attr_getfork(x,i,&f);
+            if(!rc)rc=hp_evict_fork(x,&f,limit,x->blocks,&changed);
+            if(!rc&&changed)rc=hp_resize_attr_fork(x,i,&f,&next);
+            hp_fork_free(x,&f);
+        }
+        i=next;
+    }
+    return rc;
+}
 /* Resize the actual allocation geometry, not the enclosing host media.
  * The old alternate header is retired and the new header and bitmap are
- * committed with the catalogue/extents transaction. A tail containing live
- * extents requires a separate relocation pass. Journalled volumes use
- * the same native ring and geometry-aware replay validation. */
+ * committed with the catalogue/extents transaction. Relocate ordinary
+ * data, resource, special-file and attribute forks out of the removed
+ * tail. Journalled volumes use native geometry-aware journal replay. */
 int hfsplus_catalog_resize_v2(HfsPlusCatalogV2 *v,uint64_t bytes,uint32_t flags)
 {
     if(!v||!v->host||flags||!v->block_bytes||bytes%v->block_bytes||
@@ -933,16 +1046,26 @@ int hfsplus_catalog_resize_v2(HfsPlusCatalogV2 *v,uint64_t bytes,uint32_t flags)
     memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);
     const uint32_t wanted=(uint32_t)(bytes/v->block_bytes);
     if(rc||wanted==v->blocks)goto done;
+    rc=hp_check_namespace(x);if(rc)goto done;
     const uint32_t oldblocks=x->blocks;
     const uint64_t oldalt=x->alt,newalt=bytes-1024u;
     const uint32_t oldtail=(uint32_t)(oldalt/x->unit),newtail=(uint32_t)(newalt/x->unit);
     const uint32_t front=(1536u+x->unit-1u)/x->unit;
     if(newtail<front){rc=IFS_FS_NO_SPACE;goto done;}
     /* Exclude only the old reserved header blocks from the tail test.
-     * All other allocated blocks must still fit before the new header. */
-    if(newtail<oldtail)for(uint32_t b=newtail;b<oldtail;++b){
-        if(hp_cancel(x)){rc=IFS_FS_BUSY;goto done;}
-        if(hp_bit(x->map,b)){rc=IFS_FS_NO_SPACE;goto done;}
+     * Evacuate owned forks first. The journal and physical bad-block
+     * reservations may not be silently moved or discarded. */
+    if(newtail<oldtail){
+        int occupied=0;
+        for(uint32_t b=newtail;b<oldtail;++b){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;goto done;}
+            if(hp_bit(x->map,b)){occupied=1;break;}
+        }
+        if(occupied){rc=hp_resize_evacuate(x,newtail);if(rc)goto done;}
+        for(uint32_t b=newtail;b<oldtail;++b){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;goto done;}
+            if(hp_bit(x->map,b)){rc=IFS_FS_NO_SPACE;goto done;}
+        }
     }
     uint32_t mapbytes=wanted/8u+(wanted%8u!=0u);
     uint8_t *map=hp_alloc(x,mapbytes);

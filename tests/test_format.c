@@ -905,6 +905,44 @@ int main(int argc,char **argv)
         CHECK(core->probe(&wrh,&detected)==IFS_FS_CORRUPT);
         close(wm.fd);
     }
+    /* Independently force allocations at the end of the original
+     * volume, then verify that a shrink evacuates all native forks. */
+    {
+        char resize_path[]="/tmp/hfsplus-tail-XXXXXX";
+        Media rm={.sector=m.sector,.bytes=m.bytes};
+        rm.fd=mkstemp(resize_path);CHECK(rm.fd>=0);unlink(resize_path);
+        CHECK(ftruncate(rm.fd,(off_t)rm.bytes)==0);
+        IfsFsHostRuntimeV2 rh=h;rh.context=&rm;
+        rh.capabilities&=~IFS_FS_HOST_DISCARD;rh.discard=NULL;
+        CHECK(vol->format(&rh,variant,"TailEvacuation",0)==IFS_FS_OK);
+        CHECK(core->mount(&rh,&mount,&info)==IFS_FS_OK);
+        CHECK(core->create(mount,"/tail",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+        CHECK(core->unmount(mount)==IFS_FS_OK);
+        uint8_t header[512];
+        CHECK(pread(rm.fd,header,sizeof(header),1024)==sizeof(header));
+        test_put32(header+52,(uint32_t)(rm.bytes/4096u)-64u);
+        CHECK(pwrite(rm.fd,header,sizeof(header),1024)==sizeof(header));
+        CHECK(pwrite(rm.fd,header,sizeof(header),(off_t)(rm.bytes-1024u))==sizeof(header));
+        CHECK(core->mount(&rh,&mount,&info)==IFS_FS_OK);
+        memset(payload,0x5a,sizeof(payload));
+        CHECK(core->write(mount,"/tail",0,payload,sizeof(payload))==IFS_FS_OK);
+        CHECK(streams->write(mount,"/tail",resource,0,payload,sizeof(payload),&stream_bytes)==IFS_FS_OK);
+        CHECK(meta->set_xattr(mount,"/tail","user.tail",bigattr,sizeof(bigattr),0)==IFS_FS_OK);
+        IfsFsExtentV2 extent[4];uint32_t count=0;
+        CHECK(map->map(mount,"/tail",0,extent,4,&count)==IFS_FS_OK&&count&&extent[0].physical_offset>rm.bytes/2);
+        CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+        CHECK(vol->resize(mount,rm.bytes/2,0)==IFS_FS_OK);
+        CHECK(vol->query(mount,&info)==IFS_FS_OK&&info.total_bytes==rm.bytes/2);
+        CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+        CHECK(map->map(mount,"/tail",0,extent,4,&count)==IFS_FS_OK&&count&&extent[0].physical_offset+extent[0].length<=rm.bytes/2-4096u);
+        CHECK(core->read(mount,"/tail",0,actual,sizeof(actual))==IFS_FS_OK&&!memcmp(actual,payload,sizeof(actual)));
+        CHECK(streams->read(mount,"/tail",resource,0,actual,sizeof(actual),&stream_bytes)==IFS_FS_OK&&stream_bytes==sizeof(actual)&&!memcmp(actual,payload,sizeof(actual)));
+        CHECK(meta->get_xattr(mount,"/tail","user.tail",bigactual,sizeof(bigactual),&attr_bytes)==IFS_FS_OK&&attr_bytes==sizeof(bigattr)&&!memcmp(bigactual,bigattr,sizeof(bigattr)));
+        CHECK(core->unmount(mount)==IFS_FS_OK);
+        CHECK(core->mount(&rh,&mount,&info)==IFS_FS_OK&&info.total_bytes==rm.bytes/2);
+        CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+        CHECK(core->unmount(mount)==IFS_FS_OK);close(rm.fd);
+    }
     /* Exercise non-default native allocation geometry, including journal
      * files, writes across allocation boundaries, and HFSX case folding. */
     for(uint32_t unit=512u;unit<=65536u;unit*=2u){
