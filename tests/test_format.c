@@ -341,6 +341,17 @@ int main(int argc,char **argv)
     CHECK(core->remove(mount,"/shared")==IFS_FS_OK);
     CHECK(core->remove(mount,"/alias2")==IFS_FS_OK);
     CHECK(core->read(mount,"/target/alias",0,actual,6)==IFS_FS_OK && !memcmp(actual,"SHARED",6));
+    CHECK(meta->get_acl&&meta->set_acl);
+    uint8_t acl[68]={0x01,0x2c,0xc1,0x6d};
+    acl[39]=1;acl[43]=2;acl[44]=0xab;acl[63]=1;acl[67]=2;
+    CHECK(meta->set_acl(mount,"/target/alias",acl,sizeof(acl)-1)==IFS_FS_INVALID);
+    CHECK(meta->set_acl(mount,"/target/alias",acl,sizeof(acl))==IFS_FS_OK);
+    CHECK(meta->get_acl(mount,"/target/alias",NULL,0,&attr_bytes)==IFS_FS_OK && attr_bytes==sizeof(acl));
+    CHECK(meta->get_acl(mount,"/target/alias",actual,4,&attr_bytes)==IFS_FS_NO_SPACE && !attr_bytes);
+    CHECK(meta->get_acl(mount,"/target/alias",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK && attr_bytes==sizeof(acl) && !memcmp(actual,acl,sizeof(acl)));
+    CHECK(meta->set_acl(mount,"/target/alias",NULL,0)==IFS_FS_OK);
+    CHECK(meta->get_acl(mount,"/target/alias",NULL,0,&attr_bytes)==IFS_FS_NOT_FOUND);
+    CHECK(meta->set_acl(mount,"/target/alias",acl,sizeof(acl))==IFS_FS_OK);
     CHECK(vol->check(mount,0,&errors)==IFS_FS_OK && !errors);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);
@@ -352,6 +363,8 @@ int main(int argc,char **argv)
     CHECK(meta->symlink(mount,"/denied","/target")==IFS_FS_ACCESS);
     CHECK(core->read(mount,"/target/alias",0,actual,6)==IFS_FS_OK && !memcmp(actual,"SHARED",6));
     CHECK(meta->hardlink(mount,"/target/alias","/denied-alias")==IFS_FS_ACCESS);
+    CHECK(meta->get_acl(mount,"/target/alias",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK && attr_bytes==sizeof(acl) && !memcmp(actual,acl,sizeof(acl)));
+    CHECK(meta->set_acl(mount,"/target/alias",NULL,0)==IFS_FS_ACCESS);
     CHECK(handles->open(mount,"/target/moved/handle",IFS_FS_OPEN_WRITE,&file)==IFS_FS_ACCESS && !file);
     CHECK(handles->open(mount,"/target/moved/handle",IFS_FS_OPEN_READ,&file)==IFS_FS_OK);
     CHECK(handles->pread(mount,file,0,actual,sizeof(actual),&transferred)==IFS_FS_OK && transferred==3 && !memcmp(actual,"han",3));

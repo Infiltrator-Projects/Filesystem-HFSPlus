@@ -824,6 +824,18 @@ static int metadata_set_xattr(void *volume,const char *path,const char *name,con
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
     return rc?rc:refresh_mutation(slot,hfsplus_catalog_set_xattr_v2(&slot->catalog,path,name,data,bytes,flags));
 }
+static int metadata_get_acl(void *volume,const char *path,void *data,uint32_t cap,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    return rc?rc:release_mount(slot,hfsplus_catalog_get_acl_v2(&slot->catalog,path,data,cap,bytes));
+}
+static int metadata_set_acl(void *volume,const char *path,const void *data,uint32_t bytes)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    return rc?rc:refresh_mutation(slot,hfsplus_catalog_set_acl_v2(&slot->catalog,path,data,bytes));
+}
 static int metadata_set(void *volume,const char *path,const IfsFsMetadataV2 *m)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
@@ -834,12 +846,12 @@ static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
              IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES|IFS_FS_META_READLINK
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES|IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_GET_XATTR|IFS_FS_META_SET_XATTR
+             |IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES|IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_GET_XATTR|IFS_FS_META_SET_XATTR|IFS_FS_META_GET_ACL|IFS_FS_META_SET_ACL
 #endif
     },
     .get=metadata_get,.readlink=metadata_readlink
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.set=metadata_set,.symlink=metadata_symlink,.hardlink=metadata_hardlink,.get_xattr=metadata_get_xattr,.set_xattr=metadata_set_xattr
+    ,.set=metadata_set,.symlink=metadata_symlink,.hardlink=metadata_hardlink,.get_xattr=metadata_get_xattr,.set_xattr=metadata_set_xattr,.get_acl=metadata_get_acl,.set_acl=metadata_set_acl
 #endif
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD

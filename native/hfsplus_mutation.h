@@ -1530,10 +1530,24 @@ static int hp_attr_store(HpTxn *x,uint32_t at,const uint8_t *key,const void *dat
     if(!rc)x->attr_dirty=1;
     return rc;
 }
+/* Apple XNU kauth_filesec disk representation: 44-byte fixed header
+ * (magic, two GUIDs, ACE count and ACL flags), 24 bytes per ACE.
+ * Source: https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/kauth.h
+ * Preserve GUIDs, private flags and ordered ACEs exactly. Authorization
+ * against credentials belongs to the caller's security policy. */
+static int hp_filesec_valid(const void *data,uint32_t bytes)
+{
+    const uint8_t *p=data;
+    if(!p||bytes<44u||rd32(p)!=0x012cc16du)return 0;
+    uint32_t n=rd32(p+36);
+    if(n==UINT32_MAX)return bytes==44u;
+    return n<=128u&&bytes==44u+n*24u;
+}
 int hfsplus_catalog_set_xattr_v2(HfsPlusCatalogV2 *v,const char *path,const char *name,const void *data,uint32_t bytes,uint32_t flags)
 {
     if(!v||!v->host||!path||!name||(!data&&bytes)||flags>2u||(!data&&flags))return IFS_FS_INVALID;
     if(!strcmp(name,"com.apple.ResourceFork")||!strcmp(name,"com.apple.decmpfs"))return IFS_FS_UNSUPPORTED;
+    if(!strcmp(name,"com.apple.system.Security")&&data&&!hp_filesec_valid(data,bytes))return IFS_FS_INVALID;
     const IfsFsHostRuntimeV2 *h=v->host;
     HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
     memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);HpRec *r=NULL;
@@ -1574,4 +1588,24 @@ int hfsplus_catalog_set_xattr_v2(HfsPlusCatalogV2 *v,const char *path,const char
     }
     if(!rc){hp32(hp_value(r)+20,hp_now(x));rc=hp_commit(x);}
     hp_dispose(x);h->release(h->context,x);return rc;
+}
+
+/* Return native file security bytes, never a fabricated POSIX ACL.
+ * A size query also checks the structure, and a short buffer is unchanged. */
+int hfsplus_catalog_get_acl_v2(HfsPlusCatalogV2 *v,const char *path,void *data,uint32_t cap,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(!v||!v->host||!path||(!data&&cap))return IFS_FS_INVALID;
+    uint8_t buf[44u+128u*24u];uint32_t n=0;
+    int rc=hfsplus_catalog_get_xattr_v2(v,path,"com.apple.system.Security",buf,sizeof(buf),&n);
+    if(rc==IFS_FS_NO_SPACE)return IFS_FS_CORRUPT;
+    if(rc)return rc;
+    if(!hp_filesec_valid(buf,n))return IFS_FS_CORRUPT;
+    return hp_attr_copy(buf,n,data,cap,bytes);
+}
+int hfsplus_catalog_set_acl_v2(HfsPlusCatalogV2 *v,const char *path,const void *data,uint32_t bytes)
+{
+    if((!data&&bytes)||(data&&!hp_filesec_valid(data,bytes)))return IFS_FS_INVALID;
+    return hfsplus_catalog_set_xattr_v2(v,path,"com.apple.system.Security",data,bytes,0);
 }
