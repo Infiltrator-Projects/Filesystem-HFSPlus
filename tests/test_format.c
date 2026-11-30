@@ -10,17 +10,33 @@
 #include <dlfcn.h>
 #include <sys/random.h>
 typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes,discards,fail_discard;
-    uint64_t discard_at,discard_bytes;} Media;
+    uint64_t discard_at,discard_bytes,journal_at,journal_length;
+    unsigned journal_published,fail_home;} Media;
 static int rd(void *ctx,uint64_t at,void *p,uint32_t n)
 {
     Media *m=ctx;
     if(at%m->sector || n%m->sector || n>m->sector || at>m->bytes || n>m->bytes-at)return -1;
     return pread(m->fd,p,n,(off_t)at)==(ssize_t)n?0:-1;
 }
+static uint64_t test_get64(const uint8_t *p)
+{uint64_t n=0;for(unsigned i=0;i<8;++i)n=(n<<8)|p[i];return n;}
+static void test_put32(uint8_t *p,uint32_t n)
+{for(unsigned i=0;i<4;++i)p[i]=(uint8_t)(n>>(24u-8u*i));}
+static void test_put64(uint8_t *p,uint64_t n)
+{test_put32(p,(uint32_t)(n>>32));test_put32(p+4,(uint32_t)n);}
 static int wr(void *ctx,uint64_t at,const void *p,uint32_t n)
 {
     Media *m=ctx;
     if(at%m->sector || n%m->sector || n>m->sector || at>m->bytes || n>m->bytes-at)return -1;
+    if(m->journal_at){
+        if(at==m->journal_at&&n>=44u){
+            const uint8_t *b=p;
+            if(b[0]==0x4a&&b[1]==0x4e&&b[2]==0x4c&&b[3]==0x78)
+                m->journal_published=test_get64(b+8)!=test_get64(b+16);
+        }
+        if(m->fail_home&&m->journal_published&&
+           (at<m->journal_at||at>=m->journal_at+m->journal_length))return -1;
+    }
     ++m->writes;
     return pwrite(m->fd,p,n,(off_t)at)==(ssize_t)n?0:-1;
 }
@@ -449,6 +465,65 @@ int main(int argc,char **argv)
     CHECK(pread(m.fd,alternate,sizeof(alternate),(off_t)(m.bytes-1024u))==(ssize_t)sizeof(alternate));
     CHECK(!memcmp(primary,alternate,sizeof(primary)));
     puts("HFS+/HFSX native format, allocation, catalogue and alternate header PASS");
+    /* Build a disposable native journal fixture using real catalogue
+     * records and extents, then exercise durable journal publication. */
+    char journal_path[]="/tmp/hfsplus-journal-XXXXXX";
+    Media j={.sector=m.sector,.bytes=m.bytes};
+    j.fd=mkstemp(journal_path);CHECK(j.fd>=0);unlink(journal_path);
+    CHECK(ftruncate(j.fd,(off_t)j.bytes)==0);
+    IfsFsHostRuntimeV2 jhost=h,jro=ro;jhost.context=&j;jro.context=&j;
+    CHECK(vol->format(&jhost,variant,"JournalHFS",0)==IFS_FS_OK);
+    CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK);
+    CHECK(core->create(mount,"/.journal_info_block",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->truncate(mount,"/.journal_info_block",4096u)==IFS_FS_OK);
+    CHECK(core->create(mount,"/.journal",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->truncate(mount,"/.journal",256u*1024u)==IFS_FS_OK);
+    IfsFsExtentV2 je[2]={{0}};uint32_t jc=0;
+    CHECK(map->map(mount,"/.journal_info_block",0,je,2,&jc)==IFS_FS_OK&&jc==1&&je[0].length==4096u);
+    uint64_t jib_at=je[0].physical_offset;
+    CHECK(map->map(mount,"/.journal",0,je,2,&jc)==IFS_FS_OK&&jc==1&&je[0].length==256u*1024u);
+    j.journal_at=je[0].physical_offset;j.journal_length=je[0].length;
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    uint8_t jheader[4096]={0},jib[4096]={0},vh[512];
+    CHECK(j.sector<=sizeof(jheader));
+    test_put32(jib,1u);test_put64(jib+36,j.journal_at);test_put64(jib+44,j.journal_length);
+    CHECK(pwrite(j.fd,jib,sizeof(jib),(off_t)jib_at)==(ssize_t)sizeof(jib));
+    test_put32(jheader,0x4a4e4c78u);test_put32(jheader+4,0x12345678u);
+    test_put64(jheader+8,j.sector);test_put64(jheader+16,j.sector);
+    test_put64(jheader+24,j.journal_length);test_put32(jheader+32,4096u);
+    test_put32(jheader+40,j.sector);test_put32(jheader+44,10u);
+    uint32_t jck=0;for(unsigned i=0;i<44;++i)jck=(jck<<8)^(jck+jheader[i]);
+    test_put32(jheader+36,~jck);
+    CHECK(pwrite(j.fd,jheader,j.sector,(off_t)j.journal_at)==(ssize_t)j.sector);
+    CHECK(pread(j.fd,vh,sizeof(vh),1024)==(ssize_t)sizeof(vh));
+    test_put32(vh+4,0x2100u);test_put32(vh+8,0x4846534au);test_put32(vh+12,(uint32_t)(jib_at/4096u));
+    CHECK(pwrite(j.fd,vh,sizeof(vh),1024)==(ssize_t)sizeof(vh));
+    CHECK(pwrite(j.fd,vh,sizeof(vh),(off_t)(j.bytes-1024u))==(ssize_t)sizeof(vh));
+    CHECK(fsync(j.fd)==0);
+    CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/.journal",&entry)==IFS_FS_NOT_FOUND);
+    CHECK(core->remove(mount,"/.journal")==IFS_FS_ACCESS);
+    CHECK(core->write(mount,"/.journal_info_block",0,"x",1)==IFS_FS_ACCESS);
+    CHECK(core->create(mount,"/journalled",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->write(mount,"/journalled",0,"durable",7)==IFS_FS_OK);
+    CHECK(core->rename(mount,"/journalled","/committed")==IFS_FS_OK);
+    CHECK(core->read(mount,"/committed",0,actual,7)==IFS_FS_OK&&!memcmp(actual,"durable",7));
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+    CHECK(!j.journal_published);
+    CHECK(pread(j.fd,jheader,j.sector,(off_t)j.journal_at)==(ssize_t)j.sector);
+    CHECK(test_get64(jheader+8)==test_get64(jheader+16));
+    /* Inject failure after journal publication, before any home-sector
+     * write. The read-only native replay must recover the transaction. */
+    j.fail_home=1;
+    CHECK(core->create(mount,"/crash",IFS_FS_ENTRY_FILE)==IFS_FS_IO_ERROR);
+    CHECK(j.journal_published);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    j.fail_home=0;
+    CHECK(core->mount(&jro,&mount,&info)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/crash",&entry)==IFS_FS_OK);
+    CHECK(core->read(mount,"/committed",0,actual,7)==IFS_FS_OK&&!memcmp(actual,"durable",7));
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    close(j.fd);
     result=0;
 done:
     close(m.fd);dlclose(lib);

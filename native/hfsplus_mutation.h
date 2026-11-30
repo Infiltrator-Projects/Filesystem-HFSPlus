@@ -495,6 +495,37 @@ static int hp_attr_load(HpTxn *x)
     }
 done:hp_free(x,node);return rc;
 }
+static int hp_journal_name(HpTxn *x,uint32_t parent,const uint8_t *name,uint16_t n)
+{
+    if(!x->v->journalled||parent!=2)return 0;
+    static const char *const names[]={".journal",".journal_info_block"};
+    uint8_t key[510];
+    for(unsigned i=0;i<2;++i){
+        uint16_t len=0;
+        if(!hp_name_encode(names[i],strlen(names[i]),key,&len)&&
+           !hp_name_compare(key,len,name,n,x->v->case_sensitive))return (int)i+1;
+    }
+    return 0;
+}
+static int hp_journal_reserved(HpTxn *x,HpRec *r)
+{return hp_journal_name(x,rd32(r->raw+2),r->raw+8,rd16(r->raw+6));}
+static int hp_validate_journal_files(HpTxn *x)
+{
+    if(!x->v->journalled)return IFS_FS_OK;
+    unsigned seen=0;
+    for(uint32_t i=0;i<x->cat.n;++i){
+        HpRec *r=&x->cat.r[i];int which=hp_journal_reserved(x,r);
+        if(!which)continue;
+        if(rd16(hp_value(r))!=2||(seen&(1u<<which)))return IFS_FS_CORRUPT;
+        HfsPlusEntry e={.parent=2,.id=hp_id(r),.type=IFS_FS_ENTRY_FILE,.utf16_length=rd16(r->raw+6)};
+        memcpy(e.utf16,r->raw+8,2u*e.utf16_length);
+        parse_fork(hp_value(r)+88,&e.fork);
+        parse_fork(hp_value(r)+168,&e.resource);
+        if(journal_record(x->v,&e)!=1||hp_stub(r))return IFS_FS_CORRUPT;
+        seen|=1u<<which;
+    }
+    return seen==6u?IFS_FS_OK:IFS_FS_CORRUPT;
+}
 static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
 {
     x->v=v;x->h=v->host;x->unit=v->block_bytes;x->blocks=v->blocks;x->mapbytes=v->bitmap_bytes;
@@ -505,12 +536,23 @@ static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
     int rc=hp_read(x,1024,x->old,512);if(rc)return rc;
     memcpy(x->vh,x->old,512);rc=hp_read(x,x->alt,x->oldalt,512);if(rc)return rc;
     uint32_t attrs=rd32(x->vh+4);
+    if(v->journal_replayed)return IFS_FS_UNSUPPORTED;
     if(checking){
-        if(attrs&(1u<<13))return IFS_FS_UNSUPPORTED;
         if((attrs&(1u<<11))||!(attrs&(1u<<8)))return IFS_FS_CORRUPT;
-        /* The native startup-file payload is not a catalogue namespace. */
         if(rd32(x->vh+432+12))return IFS_FS_UNSUPPORTED;
-    }else if((attrs&((1u<<13)|(1u<<11)|(1u<<15)|(1u<<7)))||!(attrs&(1u<<8)))return IFS_FS_ACCESS;
+    }else if((attrs&((1u<<11)|(1u<<15)|(1u<<7)))||!(attrs&(1u<<8)))return IFS_FS_ACCESS;
+    if(attrs&(1u<<13)){
+        if(!v->journalled)return IFS_FS_CORRUPT;
+        if(!checking){
+            uint8_t j[44];
+            if(v->journal_header_bytes!=x->sector||rd32(x->vh+8)!=0x4846534au)
+                return IFS_FS_UNSUPPORTED;
+            rc=hp_read(x,v->journal_offset,j,sizeof(j));if(rc)return rc;
+            int le=journal_u32(j+4,1)==0x12345678u;
+            if(journal_u32(j,le)!=0x4a4e4c78u)return IFS_FS_UNSUPPORTED;
+            if(journal_u64(j+8,le)!=journal_u64(j+16,le))return IFS_FS_BUSY;
+        }
+    }
     if(rd16(x->oldalt)!=rd16(x->old)||rd16(x->oldalt+2)!=rd16(x->old+2)||
        rd32(x->oldalt+40)!=x->unit||rd32(x->oldalt+44)!=x->blocks||
        rd32(x->vh+64)<16u)return IFS_FS_CORRUPT;
@@ -526,6 +568,7 @@ static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
     rc=hp_loadtree(x,&x->cf,&x->cat,&x->ct,1);if(rc)return rc;
     rc=hp_attr_load(x);if(rc)return rc;
     rc=hp_validate_links(x);if(rc)return rc;
+    rc=hp_validate_journal_files(x);if(rc)return rc;
     for(uint32_t i=0;i<x->cat.n;++i){
         uint8_t *d=hp_value(&x->cat.r[i]);if(rd16(d)!=2)continue;
         for(unsigned k=0;k<2;++k){
@@ -693,6 +736,128 @@ static int hp_rebuild(HpTxn *x)
     if(!rc)rc=hp_tree_stage(x,&x->et,&x->ef,x->ext.n,0);
     return rc;
 }
+static void hp_j16(uint8_t *p,uint32_t n,int le)
+{if(le){p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);}else hp16(p,n);}
+static void hp_j32(uint8_t *p,uint32_t n,int le)
+{if(le){hp_j16(p,n,1);hp_j16(p+2,n>>16,1);}else hp32(p,n);}
+static void hp_j64(uint8_t *p,uint64_t n,int le)
+{if(le){hp_j32(p,(uint32_t)n,1);hp_j32(p+4,(uint32_t)(n>>32),1);}else hp64(p,n);}
+static int hp_jring_write(HpTxn *x,uint64_t pos,const void *data,uint32_t n)
+{
+    const uint8_t *p=data;
+    while(n){
+        uint64_t tail=x->v->journal_size-pos;
+        uint32_t take=tail<n?(uint32_t)tail:n;
+        int rc=hp_write(x,x->v->journal_offset+pos,p,take);
+        if(rc)return rc;
+        p+=take;n-=take;pos=journal_advance(x->v,pos,take);
+    }
+    return IFS_FS_OK;
+}
+static int hp_jheader_write(HpTxn *x,uint8_t *header,uint64_t start,uint64_t end,uint32_t seq,int le)
+{
+    hp_j64(header+8,start,le);hp_j64(header+16,end,le);hp_j32(header+44,seq,le);
+    hp_j32(header+36,journal_checksum_v2(header,44,36),le);
+    int rc=hp_write(x,x->v->journal_offset,header,x->sector);
+    return !rc&&x->h->flush(x->h->context)?IFS_FS_IO_ERROR:rc;
+}
+static int hp_patch_changed(HpTxn *x,HpPatch *p)
+{return memcmp(p->bytes,p->bytes+x->sector,x->sector)!=0;}
+static HpPatch *hp_next_changed(HpTxn *x,HpPatch *p)
+{while(p&&!hp_patch_changed(x,p))p=p->next;return p;}
+/* Write-ahead protocol: complete the ring before exposing its first
+ * block list; flush the committed journal before modifying home blocks;
+ * retire the transaction only after a durable home-block flush. Never
+ * attempt the nonjournalled rollback algorithm after publication. */
+static int hp_journal_commit(HpTxn *x)
+{
+    HfsPlusCatalogV2 *v=x->v;
+    uint8_t *header=hp_alloc(x,x->sector),*listbuf=NULL,*firstbuf=NULL,*verify=NULL;
+    if(!header)return IFS_FS_NO_MEMORY;
+    int rc=hp_read(x,v->journal_offset,header,x->sector),started=0;
+    if(rc)goto done;
+    int le=journal_u32(header+4,1)==0x12345678u;
+    uint64_t start=journal_u64(header+8,le),end=journal_u64(header+16,le);
+    uint32_t list=journal_u32(header+32,le),seq=journal_u32(header+44,le)+1u;
+    if((!le&&rd32(header+4)!=0x12345678u)||journal_u32(header,le)!=0x4a4e4c78u||
+       journal_u64(header+24,le)!=v->journal_size||journal_u32(header+40,le)!=x->sector||
+       start!=end||start<x->sector||start>=v->journal_size||start%x->sector||
+       list<48u||list%x->sector||list>v->journal_size-x->sector||
+       journal_checksum_v2(header,44,36)!=journal_u32(header+36,le)){
+        rc=IFS_FS_CORRUPT;goto done;
+    }
+    uint32_t per=(list-16u)/16u-1u;
+    if(per>65534u)per=65534u;
+    if(!per||per>(UINT32_MAX-list)/x->sector)per=(UINT32_MAX-list)/x->sector;
+    if(!per){rc=IFS_FS_UNSUPPORTED;goto done;}
+    uint64_t count=0,info=(uint64_t)v->journal_info_block*x->unit;
+    for(HpPatch *p=hp_next_changed(x,x->head);p;p=hp_next_changed(x,p->next)){
+        uint64_t stop=p->at+x->sector;
+        if((p->at<v->journal_offset+v->journal_size&&stop>v->journal_offset)||
+           (p->at<info+x->unit&&stop>info)){rc=IFS_FS_CORRUPT;goto done;}
+        ++count;
+    }
+    if(!count)goto done;
+    uint64_t groups=count/per+(count%per!=0),capacity=v->journal_size-x->sector;
+    if(count>capacity/x->sector||groups>(capacity-count*x->sector)/list||
+       count*x->sector+groups*list>=capacity){rc=IFS_FS_NO_SPACE;goto done;}
+    listbuf=hp_alloc(x,list);firstbuf=hp_alloc(x,list);
+    if(x->verify_patches)verify=hp_alloc(x,x->sector);
+    if(!listbuf||!firstbuf||(x->verify_patches&&!verify)){rc=IFS_FS_NO_MEMORY;goto done;}
+    if(hp_cancel(x)){rc=IFS_FS_BUSY;goto done;}
+    /* Invalidate stale ring data at the transaction start before writing
+     * its payload, including when an Apple reader scans beyond jhdr.end. */
+    memset(listbuf,0,x->sector);started=1;
+    rc=hp_jring_write(x,start,listbuf,x->sector);
+    if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
+    uint64_t pos=start,left=count;
+    HpPatch *patch=hp_next_changed(x,x->head);
+    for(uint64_t g=0;g<groups&&!rc;++g){
+        uint32_t n=left<per?(uint32_t)left:per;
+        uint8_t *buf=g?listbuf:firstbuf;
+        memset(buf,0,list);
+        hp_j16(buf,per+1u,le);hp_j16(buf+2,n+1u,le);
+        hp_j32(buf+4,list+n*x->sector,le);hp_j32(buf+12,g?1u:3u,le);
+        hp_j32(buf+28,seq,le);
+        uint64_t data=journal_advance(v,pos,list);
+        for(uint32_t i=0;i<n&&!rc;++i){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+            uint8_t *entry=buf+32u+16u*i;
+            hp_j64(entry,patch->at/x->sector,le);hp_j32(entry+8,x->sector,le);
+            hp_j32(entry+12,journal_checksum_v2(patch->bytes+x->sector,x->sector,UINT32_MAX),le);
+            rc=hp_jring_write(x,data,patch->bytes+x->sector,x->sector);
+            data=journal_advance(v,data,x->sector);patch=hp_next_changed(x,patch->next);
+        }
+        if(rc)break;
+        hp_j32(buf+8,journal_checksum_v2(buf,32,8),le);
+        if(g)rc=hp_jring_write(x,pos,buf,list);
+        pos=data;left-=n;
+    }
+    if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
+    if(!rc)rc=hp_jring_write(x,start,firstbuf,list);
+    if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
+    if(!rc)rc=hp_jheader_write(x,header,start,pos,seq,le);
+    /* Once the journal has been published, complete the transaction
+     * despite cancellation, or leave it available for replay. */
+    for(HpPatch *p=hp_next_changed(x,x->head);p&&!rc;p=hp_next_changed(x,p->next))
+        rc=hp_write(x,p->at,p->bytes+x->sector,x->sector);
+    if(!rc&&x->h->flush(x->h->context))rc=IFS_FS_IO_ERROR;
+    if(!rc&&verify)for(HpPatch *p=hp_next_changed(x,x->head);p&&!rc;p=hp_next_changed(x,p->next)){
+        rc=hp_read(x,p->at,verify,x->sector);
+        if(!rc&&memcmp(verify,p->bytes+x->sector,x->sector))rc=IFS_FS_IO_ERROR;
+    }
+    if(!rc)rc=hp_jheader_write(x,header,pos,pos,seq,le);
+done:
+    if(rc&&started)v->mutation_fault=1;
+    hp_free(x,verify);hp_free(x,firstbuf);hp_free(x,listbuf);hp_free(x,header);
+    return rc;
+}
+static int hp_reload_commit(HpTxn *x)
+{
+    HfsPlusCatalogV2 fresh;int rc=hfsplus_catalog_open_v2(x->h,&fresh);
+    if(rc){x->v->mutation_fault=1;return rc;}
+    hfsplus_catalog_close_v2(x->v);*x->v=fresh;return IFS_FS_OK;
+}
 static int hp_commit(HpTxn *x)
 {
     int rc=hp_rebuild(x);if(rc)return rc;
@@ -701,6 +866,13 @@ static int hp_commit(HpTxn *x)
     if(rd32(x->vh+68)==UINT32_MAX)return IFS_FS_NO_SPACE;
     hp32(x->vh+68,rd32(x->vh+68)+1u);
     rc=hp_fstage(x,&x->bf,0,x->map,x->mapbytes);
+    if(x->v->journalled){
+        hp32(x->vh+8,0x4846534au);
+        if(!rc)rc=hp_stage(x,x->alt,x->vh,512);
+        if(!rc)rc=hp_stage(x,1024,x->vh,512);
+        if(!rc)rc=hp_journal_commit(x);
+        return rc?rc:hp_reload_commit(x);
+    }
     uint8_t pending[512];memcpy(pending,x->vh,512);hp32(pending+4,(rd32(pending+4)&~(1u<<8))|(1u<<11));
     if(!rc)rc=hp_stage(x,x->alt,pending,512);
     if(!rc)rc=hp_stage(x,1024,pending,512);
@@ -733,9 +905,7 @@ static int hp_commit(HpTxn *x)
         if(bad){x->v->mutation_fault=1;(void)hp_write(x,1024,dirty,512);(void)x->h->flush(x->h->context);}
         return rc;
     }
-    HfsPlusCatalogV2 fresh;rc=hfsplus_catalog_open_v2(x->h,&fresh);
-    if(rc){x->v->mutation_fault=1;return rc;}
-    hfsplus_catalog_close_v2(x->v);*x->v=fresh;return IFS_FS_OK;
+    return hp_reload_commit(x);
 }
 static uint32_t hp_makekey(uint8_t *p,uint32_t parent,const uint8_t *name,uint16_t n)
 {hp16(p,6u+2u*n);hp32(p+2,parent);hp16(p+6,n);if(n)memcpy(p+8,name,2u*n);return 8u+2u*n;}
@@ -754,6 +924,7 @@ static int hp_path(HpTxn *x,const char *path,int parent_only,uint32_t *parent,ui
         size_t len=(size_t)(end-p);
         if(!len||(len==1&&p[0]=='.')||(len==2&&p[0]=='.'&&p[1]=='.'))return IFS_FS_INVALID;
         int rc=hp_name_encode(p,len,name,n);if(rc)return rc;
+        if(hp_journal_name(x,*parent,name,*n))return IFS_FS_ACCESS;
         HpRec *r=hp_find(x,*parent,name,*n);
         if(!*end){*out=r;return parent_only||r?IFS_FS_OK:IFS_FS_NOT_FOUND;}
         if(!r||rd16(hp_value(r))!=1)return IFS_FS_NOT_FOUND;
@@ -932,6 +1103,7 @@ static int hp_rename(HpTxn *x,const char *from,const char *to)
 static int hp_data_rec(HpTxn *x,HpRec *r,unsigned resource,uint64_t offset,const void *data,uint32_t bytes,int trunc)
 {
     uint8_t *d=hp_value(r);if(rd16(d)!=2)return IFS_FS_INVALID;
+    if(hp_journal_reserved(x,r))return IFS_FS_ACCESS;
     if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
     if(d[41]&0x20u)return IFS_FS_UNSUPPORTED; /* decmpfs */
     if(!trunc&&!bytes)return IFS_FS_OK;
@@ -1358,7 +1530,7 @@ static int hp_fork_digest(HpTxn *x,HpFork *f,uint64_t *digest)
 static int hp_move_fork(HpTxn *x,const HpMove *m,HpFork *f,uint8_t **raw)
 {
     HpRec *r=hp_byid(x,m->id);
-    if(!r||rd16(hp_value(r))!=2)return IFS_FS_CORRUPT;
+    if(!r||rd16(hp_value(r))!=2||hp_journal_reserved(x,r))return IFS_FS_CORRUPT;
     *raw=hp_value(r)+(m->kind?168u:88u);
     return hp_getfork(x,m->id,(uint8_t)m->kind,*raw,f);
 }
@@ -1425,7 +1597,7 @@ int hfsplus_catalog_plan_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t policy
         memcpy(p->identity,x->vh+104,8);
         for(uint32_t i=0;i<x->cat.n&&!rc;++i){
             HpRec *r=&x->cat.r[i];uint8_t *d=hp_value(r);uint32_t id=hp_id(r);
-            if(rd16(d)!=2||(selected&&id!=selected))continue;
+            if(rd16(d)!=2||hp_journal_reserved(x,r)||(selected&&id!=selected))continue;
             for(unsigned k=0;k<2&&!rc;++k){
                 HpFork f={0};rc=hp_getfork(x,id,k?255u:0u,d+(k?168u:88u),&f);
                 if(!rc&&f.blocks){
