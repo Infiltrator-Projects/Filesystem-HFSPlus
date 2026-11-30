@@ -630,6 +630,27 @@ int main(int argc,char **argv)
     CHECK(!memcmp(actual,"HFS Plus. ",10));
     CHECK(handles->close(mount,file)==IFS_FS_OK);
     CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&ch,&mount,&info)==IFS_FS_OK);
+    CHECK(meta->set_xattr(mount,"/packed","user.keep","keep",4,0)==IFS_FS_OK);
+    CHECK(core->write(mount,"/packed",7,"UPDATED",7)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/packed",&entry)==IFS_FS_OK&&entry.size_bytes==2800u);
+    CHECK(core->read(mount,"/packed",0,actual,28)==IFS_FS_OK&&!memcmp(actual,"Native UPDATEDed HFS Plus. ",28));
+    CHECK(meta->get_xattr(mount,"/packed","com.apple.decmpfs",NULL,0,&attr_bytes)==IFS_FS_NOT_FOUND);
+    CHECK(meta->get_xattr(mount,"/packed","user.keep",actual,sizeof(actual),&attr_bytes)==IFS_FS_OK&&attr_bytes==4&&!memcmp(actual,"keep",4));
+    CHECK(core->write(mount,"/forked",65534u,"XYZ",3)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/forked",&entry)==IFS_FS_OK&&entry.size_bytes==68336u);
+    CHECK(core->read(mount,"/forked",65532u,actual,12)==IFS_FS_OK&&!memcmp(actual,"ABXYZative c",12));
+    CHECK(streams->list(mount,"/forked",0,stream_name,sizeof(stream_name),&stream_bytes)==IFS_FS_END);
+    CHECK(meta->get_xattr(mount,"/forked","com.apple.decmpfs",NULL,0,&attr_bytes)==IFS_FS_NOT_FOUND);
+    CHECK(core->truncate(mount,"/forked",65540u)==IFS_FS_OK);
+    CHECK(core->truncate(mount,"/forked",65544u)==IFS_FS_OK);
+    CHECK(core->read(mount,"/forked",65540u,actual,4)==IFS_FS_OK&&!memcmp(actual,"\0\0\0\0",4));
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&cr,&mount,&info)==IFS_FS_OK);
+    CHECK(core->read(mount,"/forked",65532u,actual,8)==IFS_FS_OK&&!memcmp(actual,"ABXYZati",8));
+    CHECK(core->read(mount,"/packed",7,actual,7)==IFS_FS_OK&&!memcmp(actual,"UPDATED",7));
+    CHECK(core->unmount(mount)==IFS_FS_OK);
     close(cm.fd);
     result=0;
 done:

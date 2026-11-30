@@ -1108,14 +1108,76 @@ static int hp_rename(HpTxn *x,const char *from,const char *to)
     for(uint32_t i=0;i<x->cat.n;){HpRec *a=&x->cat.r[i];if(hp_id(a)==id||(!rd16(a->raw+6)&&rd32(a->raw+2)==id))hp_delete(&x->cat,i);else ++i;}
     rc=hp_insert(x,&x->cat,&rec,1);if(!rc)rc=hp_thread(x,id,parent,name,n,dir);return rc?rc:hp_counts(x);
 }
+/* Convert a native compressed data fork to an ordinary data fork as
+ * part of the same allocation/catalogue/attribute transaction as the
+ * caller's write or resize. No changes reach media before commit.
+ * Inline compression may coexist with a genuine resource fork; only
+ * type 4 uses that fork as private compressed-data storage. */
+static int hp_compressed_data(HpTxn *x,HpRec *r,uint64_t offset,const void *data,uint32_t bytes,int trunc)
+{
+    uint8_t *d=hp_value(r),key[268];uint32_t id=hp_id(r);
+    int rc=hp_attr_key(key,id,"com.apple.decmpfs");if(rc)return rc;
+    int found;uint32_t index=hp_attr_position(x,key,&found);
+    if(!found)return IFS_FS_CORRUPT;
+    const uint8_t *a=x->attrs.r[index].raw,*value=a+2u+rd16(a);
+    if(rd32(value)!=0x10u)return IFS_FS_UNSUPPORTED;
+    if(rd32(value+12)<16u||journal_u32(value+16,1)!=0x636d7066u)return IFS_FS_CORRUPT;
+    uint32_t type=journal_u32(value+20,1);
+    if(type!=1u&&type!=3u&&type!=4u)return IFS_FS_UNSUPPORTED;
+    HfsPlusEntry e={.id=id,.type=IFS_FS_ENTRY_FILE,.compressed=1u};
+    parse_fork(d+88,&e.fork);e.fork.owner=id;
+    parse_fork(d+168,&e.resource);e.resource.owner=id;e.resource.kind=255u;
+    uint64_t old=0;rc=hp_decmpfs(x->v,&e,0,NULL,0,&old,0);if(rc)return rc;
+    uint64_t size=trunc?offset:offset+bytes>old?offset+bytes:old;
+    if(size>(uint64_t)x->blocks*x->unit)return IFS_FS_NO_SPACE;
+    /* Old sectors remain readable from the original mount snapshot
+     * even after their allocation bits are freed in the staged map. */
+    if(type==4u){
+        HpFork rf={0};
+        rc=hp_getfork(x,id,255u,d+168,&rf);
+        if(!rc)rc=hp_resize(x,&rf,0,x->blocks,0);
+        if(!rc){rf.size=0;rc=hp_putfork(x,id,255u,d+168,&rf);}
+        hp_fork_free(x,&rf);
+        if(rc)return rc;
+    }
+    HpFork f={.clump=rd32(d+96)};
+    uint64_t wanted=size/x->unit+(size%x->unit!=0u);
+    rc=hp_resize(x,&f,(uint32_t)wanted,x->blocks,1);
+    uint64_t keep=old<size?old:size;
+    const uint32_t limit=1024u*1024u;
+    uint32_t chunk=keep<limit?(uint32_t)keep:limit;
+    uint8_t *buffer=NULL;
+    if(!rc&&chunk){buffer=hp_alloc(x,chunk);if(!buffer)rc=IFS_FS_NO_MEMORY;}
+    for(uint64_t at=0;!rc&&at<keep;){
+        if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+        uint32_t n=keep-at<chunk?(uint32_t)(keep-at):chunk;
+        rc=hp_decmpfs(x->v,&e,at,buffer,n,NULL,1);
+        if(!rc)rc=hp_fstage(x,&f,at,buffer,n);
+        at+=n;
+    }
+    hp_free(x,buffer);
+    if(!rc&&!trunc)rc=hp_fstage(x,&f,offset,data,bytes);
+    if(!rc){f.size=size;rc=hp_putfork(x,id,0,d+88,&f);}
+    hp_fork_free(x,&f);
+    if(!rc)rc=hp_attr_delete_value(x,index);
+    if(!rc){
+        d[41]&=(uint8_t)~0x20u;
+        hp_attr_flags(x,r);
+        hp32(d+16,hp_now(x));hp32(d+20,hp_now(x));
+    }
+    return rc;
+}
 static int hp_data_rec(HpTxn *x,HpRec *r,unsigned resource,uint64_t offset,const void *data,uint32_t bytes,int trunc)
 {
     uint8_t *d=hp_value(r);if(rd16(d)!=2)return IFS_FS_INVALID;
     if(hp_journal_reserved(x,r))return IFS_FS_ACCESS;
     if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
-    if(d[41]&0x20u)return IFS_FS_UNSUPPORTED; /* decmpfs */
     if(!trunc&&!bytes)return IFS_FS_OK;
     if(offset>UINT64_MAX-bytes)return IFS_FS_NO_SPACE;
+    if(d[41]&0x20u){
+        if(resource)return IFS_FS_UNSUPPORTED;
+        return hp_compressed_data(x,r,offset,data,bytes,trunc);
+    }
     uint8_t *raw=d+(resource?168:88);uint64_t old=rd64(raw),size=trunc?offset:offset+bytes>old?offset+bytes:old;
     if(size>(uint64_t)x->blocks*x->unit)return IFS_FS_NO_SPACE;
     uint64_t wanted=size/x->unit+(size%x->unit!=0);
