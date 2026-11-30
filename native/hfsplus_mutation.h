@@ -485,7 +485,7 @@ static int hp_create(HpTxn *x,const char *path,uint32_t type)
     uint32_t id=rd32(x->vh+64);if(id<16||id==UINT32_MAX||hp_byid(x,id))return IFS_FS_NO_SPACE;
     HpRec rec={0};uint32_t key=hp_makekey(rec.raw,parent,name,n);uint8_t *d=rec.raw+key;
     int dir=type==IFS_FS_ENTRY_DIRECTORY;rec.len=key+(dir?88u:248u);
-    hp16(d,dir?1:2);hp16(d+2,2);hp32(d+8,id);
+    hp16(d,dir?1:2);hp16(d+2,dir?0:2);hp32(d+8,id);
     uint32_t now=hp_now(x);for(unsigned i=12;i<=24;i+=4)hp32(d+i,now);
     hp16(d+42,dir?0040755:0100644);
     rc=hp_insert(x,&x->cat,&rec,1);if(!rc)rc=hp_thread(x,id,parent,name,n,dir);
@@ -521,7 +521,7 @@ static int hp_rename(HpTxn *x,const char *from,const char *to)
     if(dst&&hp_id(dst)!=id){if(dir!=(rd16(hp_value(dst))==1))return IFS_FS_INVALID;rc=hp_erase(x,hp_id(dst));if(rc)return rc;}
     src=hp_byid(x,id);if(!src)return IFS_FS_CORRUPT;
     HpRec rec={0};uint32_t key=hp_makekey(rec.raw,parent,name,n);rec.len=key+(dir?88u:248u);
-    memcpy(rec.raw+key,hp_value(src),rec.len-key);hp16(rec.raw+key+2,rd16(rec.raw+key+2)|2u);
+    memcpy(rec.raw+key,hp_value(src),rec.len-key);if(!dir)hp16(rec.raw+key+2,rd16(rec.raw+key+2)|2u);
     for(uint32_t i=0;i<x->cat.n;){HpRec *a=&x->cat.r[i];if(hp_id(a)==id||(!rd16(a->raw+6)&&rd32(a->raw+2)==id))hp_delete(&x->cat,i);else ++i;}
     rc=hp_insert(x,&x->cat,&rec,1);if(!rc)rc=hp_thread(x,id,parent,name,n,dir);return rc?rc:hp_counts(x);
 }
