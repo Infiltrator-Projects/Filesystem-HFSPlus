@@ -482,6 +482,20 @@ typedef struct {
     uint32_t type,special,stub,compressed;
     HfsPlusForkV2 fork,resource;
 } HfsPlusEntry;
+/* The BSD mode selects the native catalogue file kind. A missing
+ * type in a classic Mac OS record remains an ordinary legacy file. */
+static uint32_t hp_entry_kind(uint16_t mode)
+{
+    switch(mode&0170000u){
+    case 0:case 0100000u:return IFS_FS_ENTRY_FILE;
+    case 0120000u:return IFS_FS_ENTRY_LINK;
+    case 0020000u:return IFS_FS_ENTRY_CHAR_DEVICE;
+    case 0060000u:return IFS_FS_ENTRY_BLOCK_DEVICE;
+    case 0010000u:return IFS_FS_ENTRY_FIFO;
+    case 0140000u:return IFS_FS_ENTRY_SOCKET;
+    default:return 0;
+    }
+}
 static int decode_record(const uint8_t *node,uint32_t node_bytes,
                          uint32_t begin,uint32_t finish,HfsPlusEntry *e)
 {
@@ -524,9 +538,12 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
             if(!e->special)return IFS_FS_CORRUPT;
             for(unsigned i=88;i<248;++i)if(data[i])return IFS_FS_CORRUPT;
         }
-        if((rd16(data+42u)&0170000u)==0120000u)e->type=IFS_FS_ENTRY_LINK;
+        e->type=hp_entry_kind(rd16(data+42u));
+        if(!e->type)return IFS_FS_UNSUPPORTED;
         parse_fork(data+88,&e->fork);e->fork.owner=e->id;
         parse_fork(data+168,&e->resource);e->resource.owner=e->id;e->resource.kind=255u;
+        if(e->type!=IFS_FS_ENTRY_FILE&&e->type!=IFS_FS_ENTRY_LINK&&
+           (e->fork.length||e->fork.total_blocks||e->compressed||e->stub))return IFS_FS_CORRUPT;
     } else if(type==3u || type==4u) {
         e->type=0u; /* catalog thread, never returned as child */
     } else return IFS_FS_CORRUPT;
@@ -690,7 +707,7 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
             rc=decode_record(node,v->node_bytes,begin,finish,&record);
             if(rc!=IFS_FS_OK)goto done;
             if(scan->verify_allocation) {
-                if(record.type==IFS_FS_ENTRY_FILE||record.type==IFS_FS_ENTRY_LINK) {
+                if(record.type&&record.type!=IFS_FS_ENTRY_DIRECTORY) {
                     rc=validate_extent_allocation(v,&record.fork);
                     if(rc!=IFS_FS_OK)goto done;
                     rc=validate_extent_allocation(v,&record.resource);

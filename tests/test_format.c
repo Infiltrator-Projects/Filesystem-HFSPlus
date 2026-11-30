@@ -304,6 +304,29 @@ int main(int argc,char **argv)
     CHECK(core->create(mount,"/nested",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
     CHECK(core->create(mount,"/nested/child",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
     CHECK(core->create(mount,"/target",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
+    const char *special_paths[]={"/target/char","/target/block","/target/fifo","/target/socket"};
+    const uint32_t special_types[]={IFS_FS_ENTRY_CHAR_DEVICE,IFS_FS_ENTRY_BLOCK_DEVICE,IFS_FS_ENTRY_FIFO,IFS_FS_ENTRY_SOCKET};
+    const uint32_t special_modes[]={0020000u,0060000u,0010000u,0140000u};
+    for(unsigned i=0;i<4;++i){
+        CHECK(core->create(mount,special_paths[i],special_types[i])==IFS_FS_OK);
+        CHECK(core->stat(mount,special_paths[i],&entry)==IFS_FS_OK&&entry.type==special_types[i]&&!entry.size_bytes);
+        CHECK(meta->get(mount,special_paths[i],&metadata)==IFS_FS_OK&&(metadata.mode&0170000u)==special_modes[i]);
+        CHECK(core->write(mount,special_paths[i],0,"x",1)==IFS_FS_INVALID);
+        CHECK(core->truncate(mount,special_paths[i],1)==IFS_FS_INVALID);
+        CHECK(core->read(mount,special_paths[i],0,actual,1)==IFS_FS_INVALID);
+    }
+    IfsFsDeviceNumberV2 dev={.major_number=3,.minor_number=0x12345},observed_dev={0};
+    uint32_t dev_bytes=0;
+    CHECK(meta->set_xattr(mount,special_paths[0],IFS_FS_DEVICE_PROPERTY,&dev,sizeof(dev),0)==IFS_FS_OK);
+    CHECK(meta->set_xattr(mount,special_paths[1],IFS_FS_DEVICE_PROPERTY,&dev,sizeof(dev),2)==IFS_FS_OK);
+    CHECK(meta->get_xattr(mount,special_paths[0],IFS_FS_DEVICE_PROPERTY,NULL,0,&dev_bytes)==IFS_FS_OK&&dev_bytes==sizeof(dev));
+    CHECK(meta->get_xattr(mount,special_paths[0],IFS_FS_DEVICE_PROPERTY,&observed_dev,sizeof(observed_dev),&dev_bytes)==IFS_FS_OK&&
+          !memcmp(&dev,&observed_dev,sizeof(dev)));
+    CHECK(meta->get_xattr(mount,special_paths[2],IFS_FS_DEVICE_PROPERTY,&observed_dev,sizeof(observed_dev),&dev_bytes)==IFS_FS_NOT_FOUND);
+    CHECK(meta->set_xattr(mount,special_paths[2],IFS_FS_DEVICE_PROPERTY,&dev,sizeof(dev),0)==IFS_FS_INVALID);
+    dev.major_number=256;
+    CHECK(meta->set_xattr(mount,special_paths[0],IFS_FS_DEVICE_PROPERTY,&dev,sizeof(dev),0)==IFS_FS_INVALID);
+    dev.major_number=3;
     for(unsigned i=0;i<64u;++i){
         snprintf(path,sizeof(path),"/nested/child/f%03u",i);
         CHECK(core->create(mount,path,IFS_FS_ENTRY_FILE)==IFS_FS_OK);
@@ -467,6 +490,10 @@ int main(int argc,char **argv)
     CHECK(core->read(mount,"/target/moved/f001",0,actual,3)==IFS_FS_OK && !memcmp(actual,"new",3));
     CHECK(core->read(mount,"/target/moved/f001",8192u,actual,3)==IFS_FS_OK && !memcmp(actual,"end",3));
     CHECK(core->stat(mount,"/target/moved/f063",&entry)==IFS_FS_OK);
+    for(unsigned i=0;i<4;++i)
+        CHECK(core->stat(mount,special_paths[i],&entry)==IFS_FS_OK&&entry.type==special_types[i]&&!entry.size_bytes);
+    CHECK(meta->get_xattr(mount,special_paths[0],IFS_FS_DEVICE_PROPERTY,&observed_dev,sizeof(observed_dev),&dev_bytes)==IFS_FS_OK&&
+          !memcmp(&dev,&observed_dev,sizeof(dev)));
     CHECK(meta->readlink(mount,"/target/moved/link",link_target,sizeof(link_target),&link_bytes)==IFS_FS_OK &&
           link_bytes==10 && !strcmp(link_target,"../missing"));
     CHECK(meta->symlink(mount,"/denied","/target")==IFS_FS_ACCESS);

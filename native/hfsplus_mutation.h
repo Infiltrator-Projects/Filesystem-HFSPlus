@@ -964,7 +964,16 @@ static int hp_thread(HpTxn *x,uint32_t id,uint32_t parent,const uint8_t *name,ui
 }
 static int hp_create(HpTxn *x,const char *path,uint32_t type)
 {
-    if(type!=IFS_FS_ENTRY_FILE&&type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_UNSUPPORTED;
+    uint16_t mode;
+    switch(type){
+    case IFS_FS_ENTRY_FILE:mode=0100644u;break;
+    case IFS_FS_ENTRY_DIRECTORY:mode=0040755u;break;
+    case IFS_FS_ENTRY_CHAR_DEVICE:mode=0020600u;break;
+    case IFS_FS_ENTRY_BLOCK_DEVICE:mode=0060600u;break;
+    case IFS_FS_ENTRY_FIFO:mode=0010644u;break;
+    case IFS_FS_ENTRY_SOCKET:mode=0140600u;break;
+    default:return IFS_FS_UNSUPPORTED;
+    }
     uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;
     int rc=hp_path(x,path,1,&parent,name,&n,&r);if(rc)return rc;if(r)return IFS_FS_EXISTS;
     uint32_t id=rd32(x->vh+64);if(id<16||id==UINT32_MAX||hp_byid(x,id))return IFS_FS_NO_SPACE;
@@ -972,7 +981,7 @@ static int hp_create(HpTxn *x,const char *path,uint32_t type)
     int dir=type==IFS_FS_ENTRY_DIRECTORY;rec.len=key+(dir?88u:248u);
     hp16(d,dir?1:2);hp16(d+2,dir?0:2);hp32(d+8,id);
     uint32_t now=hp_now(x);for(unsigned i=12;i<=24;i+=4)hp32(d+i,now);
-    hp16(d+42,dir?0040755:0100644);
+    hp16(d+42,mode);
     rc=hp_insert(x,&x->cat,&rec,1);if(!rc)rc=hp_thread(x,id,parent,name,n,dir);
     if(!rc){hp32(x->vh+64,id+1u);rc=hp_counts(x);}return rc;
 }
@@ -1171,6 +1180,8 @@ static int hp_compressed_data(HpTxn *x,HpRec *r,uint64_t offset,const void *data
 static int hp_data_rec(HpTxn *x,HpRec *r,unsigned resource,uint64_t offset,const void *data,uint32_t bytes,int trunc)
 {
     uint8_t *d=hp_value(r);if(rd16(d)!=2)return IFS_FS_INVALID;
+    uint32_t kind=hp_entry_kind(rd16(d+42));
+    if(kind!=IFS_FS_ENTRY_FILE&&kind!=IFS_FS_ENTRY_LINK)return IFS_FS_INVALID;
     if(hp_journal_reserved(x,r))return IFS_FS_ACCESS;
     if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
     if(!trunc&&!bytes)return IFS_FS_OK;
@@ -1742,7 +1753,9 @@ int hfsplus_catalog_plan_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t policy
         uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;
         rc=hp_path(x,path,0,&parent,name,&n,&r);
         if(!rc)rc=hp_resolve(x,&r);
-        if(!rc&&rd16(hp_value(r))!=2)rc=IFS_FS_INVALID;
+        if(!rc&&(rd16(hp_value(r))!=2||
+           (hp_entry_kind(rd16(hp_value(r)+42))!=IFS_FS_ENTRY_FILE&&
+            hp_entry_kind(rd16(hp_value(r)+42))!=IFS_FS_ENTRY_LINK)))rc=IFS_FS_INVALID;
         if(!rc)selected=hp_id(r);
     }
     if(!rc){
@@ -1901,7 +1914,17 @@ int hfsplus_catalog_get_xattr_v2(HfsPlusCatalogV2 *v,const char *path,const char
     HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
     memset(x,0,sizeof(*x));int rc=hp_load(x,v,1);HpRec *r=NULL;
     if(!rc)rc=hp_attr_object(x,path,&r);
-    if(!rc&&!strcmp(name,"com.apple.FinderInfo"))
+    if(!rc&&!strcmp(name,IFS_FS_DEVICE_PROPERTY)){
+        uint8_t *d=hp_value(r);uint32_t kind=rd16(d)==2?hp_entry_kind(rd16(d+42)):0;
+        if(kind!=IFS_FS_ENTRY_CHAR_DEVICE&&kind!=IFS_FS_ENTRY_BLOCK_DEVICE)rc=IFS_FS_NOT_FOUND;
+        else{
+            /* Apple Darwin dev_t: major in the high eight bits, minor
+             * in the low 24 bits of HFSPlusBSDInfo.special.rawDevice. */
+            uint32_t raw=rd32(d+44);
+            IfsFsDeviceNumberV2 dev={.major_number=raw>>24,.minor_number=raw&0xffffffu};
+            rc=hp_attr_copy(&dev,sizeof(dev),data,cap,bytes);
+        }
+    }else if(!rc&&!strcmp(name,"com.apple.FinderInfo"))
         rc=hp_attr_copy(hp_value(r)+48,32,data,cap,bytes);
     else if(!rc){
         uint8_t key[268];rc=hp_attr_key(key,hp_id(r),name);
@@ -1999,7 +2022,17 @@ int hfsplus_catalog_set_xattr_v2(HfsPlusCatalogV2 *v,const char *path,const char
         uint8_t *d=hp_value(r);
         if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))rc=IFS_FS_ACCESS;
     }
-    if(!rc&&!strcmp(name,"com.apple.FinderInfo")){
+    if(!rc&&!strcmp(name,IFS_FS_DEVICE_PROPERTY)){
+        uint8_t *d=hp_value(r);uint32_t kind=rd16(d)==2?hp_entry_kind(rd16(d+42)):0;
+        if(kind!=IFS_FS_ENTRY_CHAR_DEVICE&&kind!=IFS_FS_ENTRY_BLOCK_DEVICE)rc=IFS_FS_INVALID;
+        else if(flags==1u)rc=IFS_FS_EXISTS;
+        else if(!data||bytes!=sizeof(IfsFsDeviceNumberV2))rc=IFS_FS_INVALID;
+        else{
+            IfsFsDeviceNumberV2 dev;memcpy(&dev,data,sizeof(dev));
+            if(dev.major_number>255u||dev.minor_number>0xffffffu)rc=IFS_FS_INVALID;
+            else hp32(d+44,(dev.major_number<<24)|dev.minor_number);
+        }
+    }else if(!rc&&!strcmp(name,"com.apple.FinderInfo")){
         uint8_t *d=hp_value(r);int exists=0;
         for(unsigned i=0;i<32;++i)if(d[48+i])exists=1;
         if(flags==1&&exists)rc=IFS_FS_EXISTS;
