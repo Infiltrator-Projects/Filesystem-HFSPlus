@@ -300,20 +300,7 @@ static int hp_lzfse(const IfsFsHostRuntimeV2 *host,const uint8_t *src,uint32_t n
     while(n-in>=4u){
         const uint8_t *p=src+in;
         if(p[0]!='b'||p[1]!='v'||p[2]!='x')break;
-        if(p[3]=='const uint8_t *src,uint32_t n,uint8_t *out,uint32_t expected)
-{
-    if(!n)return IFS_FS_CORRUPT;
-    unsigned marker=type==7u||type==8u?6u:type==9u||type==10u?0xccu:0xffu;
-    if(src[0]==marker){
-        if(n-1u!=expected)return IFS_FS_CORRUPT;
-        if(expected)memcpy(out,src+1,expected);
-        return IFS_FS_OK;
-    }
-    if(type==7u||type==8u)return hp_lzvn(src,n,out,expected);
-    if(type==9u||type==10u)return IFS_FS_CORRUPT;
-    return hp_lzfse(host,src,n,out,expected);
-}
-){if(n-in==4u&&pos==expected)rc=IFS_FS_OK;break;}
+        if(p[3]=='$'){if(n-in==4u&&pos==expected)rc=IFS_FS_OK;break;}
         if(n-in<8u)break;
         uint32_t raw=hp_le32(p+4);if(raw>expected-pos)break;
         if(p[3]=='-'){
@@ -344,5 +331,5 @@ static int hp_apple_chunk(const IfsFsHostRuntimeV2 *host,uint32_t type,const uin
     }
     if(type==7u||type==8u)return hp_lzvn(src,n,out,expected);
     if(type==9u||type==10u)return IFS_FS_CORRUPT;
-    return IFS_FS_UNSUPPORTED; /* non-stored LZFSE remains unimplemented */
+    return hp_lzfse(host,src,n,out,expected);
 }
