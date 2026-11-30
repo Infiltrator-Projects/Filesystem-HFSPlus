@@ -1448,6 +1448,21 @@ static unsigned hp_decompose(uint32_t c,uint16_t out[4])
     }
     out[0]=(uint16_t)c;return 1;
 }
+static void hp_canonical_order(uint8_t *out,unsigned n)
+{
+    /* Stable canonical ordering: only swap marks whose nonzero
+     * classes are descending. Never cross a starter or swap equal classes. */
+    for(unsigned i=1;i<n;++i){
+        uint16_t c=hp_name_u16(out+2u*i);unsigned cls=hp_combining_class(c),j=i;
+        if(!cls)continue;
+        while(j){
+            uint16_t prev=hp_name_u16(out+2u*(j-1u));
+            if(hp_combining_class(prev)<=cls)break;
+            out[2u*j]=(uint8_t)(prev>>8);out[2u*j+1]=(uint8_t)prev;--j;
+        }
+        out[2u*j]=(uint8_t)(c>>8);out[2u*j+1]=(uint8_t)c;
+    }
+}
 /* Validate UTF-8 and produce Apple's decomposed UTF-16BE catalogue key.
  * ':' is the POSIX presentation of an on-disk '/' name unit. */
 static int hp_name_encode(const char *s,size_t bytes,uint8_t out[510],uint16_t *units)
@@ -1469,18 +1484,7 @@ static int hp_name_encode(const char *s,size_t bytes,uint8_t out[510],uint16_t *
         if(n+k>255u)return IFS_FS_NO_SPACE;
         for(unsigned j=0;j<k;++j){out[2u*n]=(uint8_t)(d[j]>>8);out[2u*n+1u]=(uint8_t)d[j];++n;}
     }
-    /* Stable canonical ordering: only swap marks whose nonzero
-     * classes are descending. Never cross a starter or swap equal classes. */
-    for(unsigned i=1;i<n;++i){
-        uint16_t c=hp_name_u16(out+2u*i);unsigned cls=hp_combining_class(c),j=i;
-        if(!cls)continue;
-        while(j){
-            uint16_t prev=hp_name_u16(out+2u*(j-1u));
-            if(hp_combining_class(prev)<=cls)break;
-            out[2u*j]=(uint8_t)(prev>>8);out[2u*j+1]=(uint8_t)prev;--j;
-        }
-        out[2u*j]=(uint8_t)(c>>8);out[2u*j+1]=(uint8_t)c;
-    }
+    hp_canonical_order(out,n);
     *units=(uint16_t)n;return IFS_FS_OK;
 }
 #endif

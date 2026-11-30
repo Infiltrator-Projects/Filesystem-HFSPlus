@@ -319,10 +319,11 @@ static int hp_attr_key(uint8_t out[268],uint32_t id,const char *name)
             ++p;c=(c<<6)|(b&63u);
         }
         if(c<min||c>0x10ffffu||(c>=0xd800u&&c<=0xdfffu)||!c)return IFS_FS_INVALID;
-        uint16_t d[3];unsigned k=hp_decompose(c,d);
+        uint16_t d[4];unsigned k=hp_decompose(c,d);
         if(k>127u-n)return IFS_FS_NO_SPACE;
         for(unsigned j=0;j<k;++j){hp16(out+14+2*n,d[j]);++n;}
     }
+    hp_canonical_order(out+14,n);
     hp16(out,12+2*n);hp16(out+12,n);return IFS_FS_OK;
 }
 static int hp_attr_name_is(const uint8_t *raw,const char *name)
