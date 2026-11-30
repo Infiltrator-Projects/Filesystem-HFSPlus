@@ -231,6 +231,18 @@ int main(int argc,char **argv)
     CHECK(core->write(mount,"/target/moved/f001",0,"new",3u)==IFS_FS_OK);
     CHECK(core->create(mount,"/target/caf\xc3\xa9",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->stat(mount,"/target/cafe\xcc\x81",&entry)==IFS_FS_OK);
+    CHECK(meta->symlink&&meta->readlink);
+    CHECK(meta->symlink(mount,"/target/link","../missing")==IFS_FS_OK);
+    CHECK(meta->symlink(mount,"/target/link","/different")==IFS_FS_EXISTS);
+    CHECK(core->stat(mount,"/target/link",&entry)==IFS_FS_OK && entry.type==IFS_FS_ENTRY_LINK && entry.size_bytes==10);
+    CHECK(core->write(mount,"/target/link",0,"x",1)==IFS_FS_INVALID);
+    CHECK(core->truncate(mount,"/target/link",0)==IFS_FS_INVALID);
+    CHECK(meta->get(mount,"/target/link",&metadata)==IFS_FS_OK && metadata.mode==0120777u);
+    CHECK(core->rename(mount,"/target/link","/target/moved/link")==IFS_FS_OK);
+    char link_target[64];uint32_t link_bytes=0;
+    CHECK(meta->readlink(mount,"/target/moved/link",link_target,2,&link_bytes)==IFS_FS_NO_SPACE && !link_bytes);
+    CHECK(meta->readlink(mount,"/target/moved/link",link_target,sizeof(link_target),&link_bytes)==IFS_FS_OK &&
+          link_bytes==10 && !strcmp(link_target,"../missing"));
     CHECK(core->create(mount,"/target/Case",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(mount,"/target/case",IFS_FS_ENTRY_FILE)==(variant==5u?IFS_FS_OK:IFS_FS_EXISTS));
     CHECK(core->unmount(mount)==IFS_FS_OK);
@@ -238,6 +250,9 @@ int main(int argc,char **argv)
     CHECK(core->read(mount,"/target/moved/f001",0,actual,3)==IFS_FS_OK && !memcmp(actual,"new",3));
     CHECK(core->read(mount,"/target/moved/f001",8192u,actual,3)==IFS_FS_OK && !memcmp(actual,"end",3));
     CHECK(core->stat(mount,"/target/moved/f063",&entry)==IFS_FS_OK);
+    CHECK(meta->readlink(mount,"/target/moved/link",link_target,sizeof(link_target),&link_bytes)==IFS_FS_OK &&
+          link_bytes==10 && !strcmp(link_target,"../missing"));
+    CHECK(meta->symlink(mount,"/denied","/target")==IFS_FS_ACCESS);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     unsigned char primary[512],alternate[512];
     CHECK(pread(m.fd,primary,sizeof(primary),1024)==(ssize_t)sizeof(primary));

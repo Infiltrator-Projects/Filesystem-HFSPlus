@@ -550,7 +550,9 @@ static int hp_data_rec(HpTxn *x,HpRec *r,unsigned resource,uint64_t offset,const
     hp_fork_free(x,&f);return rc;
 }
 static int hp_data(HpTxn *x,const char *path,unsigned resource,uint64_t offset,const void *data,uint32_t bytes,int trunc)
-{uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;int rc=hp_path(x,path,0,&parent,name,&n,&r);return rc?rc:hp_data_rec(x,r,resource,offset,data,bytes,trunc);}
+{uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;int rc=hp_path(x,path,0,&parent,name,&n,&r);if(rc)return rc;
+    if((rd16(hp_value(r)+42)&0170000u)==0120000u)return IFS_FS_INVALID;
+    return hp_data_rec(x,r,resource,offset,data,bytes,trunc);}
 /* Native HFS+ timestamps are unsigned seconds since 1904-01-01.
  * Reject nonrepresentable values instead of wrapping the disk field. */
 static int hp_metadata_time(int64_t ns,uint32_t *out)
@@ -613,6 +615,20 @@ static int hp_label(HpTxn *x,const char *label)
     if(!rc)rc=hp_thread(x,2,1,name,n,1);
     return rc;
 }
+/* Publish the link record, thread, allocation and target in one native
+ * catalogue transaction. Finder's slnk/rhap pair matches Apple's format. */
+static int hp_symlink(HpTxn *x,const char *path,const char *target)
+{
+    if(!target||!target[0])return IFS_FS_INVALID;
+    uint32_t len=0;while(target[len]){if(len==4095u)return IFS_FS_NO_SPACE;++len;}
+    int rc=hp_create(x,path,IFS_FS_ENTRY_FILE);if(rc)return rc;
+    uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;
+    rc=hp_path(x,path,0,&parent,name,&n,&r);if(rc)return rc;
+    rc=hp_data_rec(x,r,0,0,target,len,0);if(rc)return rc;
+    uint8_t *d=hp_value(r);
+    hp16(d+42,0120777u);hp32(d+48,0x736c6e6bu);hp32(d+52,0x72686170u);
+    return IFS_FS_OK;
+}
 static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,unsigned op,uint64_t off,const void *data,uint32_t bytes)
 {
     if(!v||!v->host)return IFS_FS_INVALID;
@@ -628,6 +644,7 @@ static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,u
         else if(op==6)rc=hp_data(x,path,1,off,NULL,0,1);
         else if(op==7)rc=hp_metadata(x,path,data);
         else if(op==8)rc=hp_label(x,path);
+        else if(op==9)rc=hp_symlink(x,path,other);
         else rc=IFS_FS_INVALID;
         if(!rc)rc=hp_commit(x);
     }
@@ -660,3 +677,6 @@ int hfsplus_catalog_set_metadata_v2(HfsPlusCatalogV2 *v,const char *p,const IfsF
 
 int hfsplus_catalog_set_label_v2(HfsPlusCatalogV2 *v,const char *label)
 {return hp_operation(v,label,NULL,8,0,NULL,0);}
+
+int hfsplus_catalog_symlink_v2(HfsPlusCatalogV2 *v,const char *path,const char *target)
+{return hp_operation(v,path,target,9,0,NULL,0);}

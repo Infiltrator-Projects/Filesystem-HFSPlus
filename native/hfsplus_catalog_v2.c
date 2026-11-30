@@ -289,6 +289,7 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
            (rd32(data+48u)==0x686c6e6bu &&
             rd32(data+52u)==0x6866732bu))
             return IFS_FS_UNSUPPORTED;
+        if((rd16(data+42u)&0170000u)==0120000u)e->type=IFS_FS_ENTRY_LINK;
         parse_fork(data+88,&e->fork);e->fork.owner=e->id;
         parse_fork(data+168,&e->resource);e->resource.owner=e->id;e->resource.kind=255u;
     } else if(type==3u || type==4u) {
@@ -430,7 +431,7 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
             rc=decode_record(node,v->node_bytes,begin,finish,&record);
             if(rc!=IFS_FS_OK)goto done;
             if(scan->verify_allocation) {
-                if(record.type==IFS_FS_ENTRY_FILE) {
+                if(record.type==IFS_FS_ENTRY_FILE||record.type==IFS_FS_ENTRY_LINK) {
                     rc=validate_extent_allocation(v,&record.fork);
                     if(rc!=IFS_FS_OK)goto done;
                     rc=validate_extent_allocation(v,&record.resource);
@@ -589,7 +590,7 @@ static int emit(const HfsPlusEntry *e,IfsFsEntryV2 *dst)
     if(rc!=IFS_FS_OK)return rc;
     dst->type=e->type;
     dst->name_bytes=written;
-    dst->size_bytes=e->type==IFS_FS_ENTRY_FILE?e->fork.length:0u;
+    dst->size_bytes=(e->type==IFS_FS_ENTRY_FILE||e->type==IFS_FS_ENTRY_LINK)?e->fork.length:0u;
     dst->attributes=0;
     return IFS_FS_OK;
 }
@@ -666,6 +667,29 @@ int hfsplus_catalog_read_v2(const HfsPlusCatalogV2 *v,const char *path,
     rc=validate_extent_allocation(v,&file.fork);
     if(rc!=IFS_FS_OK)return rc;
     return fork_read_raw(v,&file.fork,offset,dst,n);
+}
+
+/* Native symbolic links are catalogue files with BSD S_IFLNK and a
+ * target stored as uninterpreted bytes in the data fork. Never resolve
+ * the target implicitly or return a partial target to the caller. */
+int hfsplus_catalog_readlink_v2(const HfsPlusCatalogV2 *v,const char *path,char *out,uint32_t cap,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(!out||!cap)return IFS_FS_INVALID;
+    HfsPlusEntry e;int rc=lookup(v,path,&e);
+    if(rc)return rc;
+    if(e.type!=IFS_FS_ENTRY_LINK)return IFS_FS_INVALID;
+    if(!e.fork.length||e.fork.length>UINT32_MAX)return IFS_FS_CORRUPT;
+    if(e.fork.length>=cap)return IFS_FS_NO_SPACE;
+    rc=validate_extent_allocation(v,&e.fork);if(rc)return rc;
+    uint32_t n=(uint32_t)e.fork.length;
+    char *target=v->host->allocate(v->host->context,n);
+    if(!target)return IFS_FS_NO_MEMORY;
+    rc=fork_read_raw(v,&e.fork,0,target,n);
+    if(!rc)for(uint32_t i=0;i<n;++i)if(!target[i]){rc=IFS_FS_CORRUPT;break;}
+    if(!rc){memcpy(out,target,n);out[n]=0;*bytes=n;}
+    v->host->release(v->host->context,target);return rc;
 }
 
 /* Map the actual data fork using the same validated allocation file and
