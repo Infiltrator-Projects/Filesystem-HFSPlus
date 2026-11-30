@@ -236,7 +236,7 @@ int main(int argc,char **argv)
     VERIFY(compare_file(core,volume,"/kernel.img",argv[2])==0);
     VERIFY(compare_file(core,volume,"/initramfs",argv[3])==0);
     const IfsFsDefragOpsV2 *map=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
-    VERIFY(map && map->header.capabilities==IFS_FS_DEFRAG_MAP && map->map);
+    VERIFY(map && map->header.capabilities==(IFS_FS_DEFRAG_MAP|IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|IFS_FS_DEFRAG_VERIFY) && map->map && map->plan && map->execute && map->verify && map->release_plan && !map->recover);
     VERIFY(verify_map(map,volume,device.fd,"/kernel.img",argv[2])==0);
     VERIFY(verify_map(map,volume,device.fd,"/initramfs",argv[3])==0);
     IfsFsExtentV2 invalid={0};
