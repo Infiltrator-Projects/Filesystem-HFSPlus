@@ -885,6 +885,11 @@ static int scrub_volume(void *volume,uint32_t flags,uint64_t *errors)
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
     return rc?rc:release_mount(slot,hfsplus_catalog_check_v2(&slot->catalog,flags,errors,1));
 }
+static int trim_volume(void *volume,uint64_t offset,uint64_t length)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    return rc?rc:release_mount(slot,hfsplus_catalog_trim_v2(&slot->catalog,offset,length));
+}
 static int sync_volume(void *volume)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
@@ -899,12 +904,12 @@ static const IfsFsVolumeOpsV2 volume_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsVolumeOpsV2),
              IFS_FS_GROUP_VOLUME,0u,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SCRUB|IFS_FS_VOLUME_REPAIR
+             |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SCRUB|IFS_FS_VOLUME_REPAIR|IFS_FS_VOLUME_TRIM
 #endif
     },
     .query=query_volume,.label=volume_label
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.format=format_volume,.set_label=set_volume_label,.sync=sync_volume,.check=check_volume,.scrub=scrub_volume,.repair=repair_volume
+    ,.format=format_volume,.set_label=set_volume_label,.sync=sync_volume,.check=check_volume,.scrub=scrub_volume,.repair=repair_volume,.trim=trim_volume
 #endif
 };
 static const IfsFsGroupHeaderV2 *query(

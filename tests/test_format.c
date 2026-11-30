@@ -9,7 +9,8 @@
 #include <unistd.h>
 #include <dlfcn.h>
 #include <sys/random.h>
-typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes;} Media;
+typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes,discards,fail_discard;
+    uint64_t discard_at,discard_bytes;} Media;
 static int rd(void *ctx,uint64_t at,void *p,uint32_t n)
 {
     Media *m=ctx;
@@ -24,6 +25,20 @@ static int wr(void *ctx,uint64_t at,const void *p,uint32_t n)
     return pwrite(m->fd,p,n,(off_t)at)==(ssize_t)n?0:-1;
 }
 static int flush(void *ctx){return fsync(((Media*)ctx)->fd);}
+/* Independent inspection of the formatter's allocation bitmap: the host
+ * rejects any request that overlaps an allocated native block. */
+static int discard_free(void *ctx,uint64_t at,uint64_t n)
+{
+    Media *m=ctx;
+    if(!n||at%4096u||n%4096u||at>m->bytes||n>m->bytes-at)return -1;
+    for(uint64_t b=at/4096u;b<(at+n)/4096u;++b){
+        unsigned char bit;
+        if(pread(m->fd,&bit,1,(off_t)(4096u+b/8u))!=1||
+           (bit&(0x80u>>(b%8u))))return -1;
+    }
+    ++m->discards;m->discard_at=at;m->discard_bytes=n;
+    return m->fail_discard?-1:0;
+}
 static void *allocate(void *ctx,size_t n){(void)ctx;return malloc(n);}
 static void release(void *ctx,void *p){(void)ctx;free(p);}
 static int entropy(void *ctx,void *p,uint32_t n)
@@ -122,10 +137,11 @@ int main(int argc,char **argv)
     CHECK(pwrite(m.fd,one_record+2,2,3u*4096u+8192u+10u)==2);
     CHECK(fsync(m.fd)==0);
     uint64_t repaired=UINT64_MAX,repair_errors=0;
-    CHECK(vol->repair);
+    CHECK(vol->repair&&vol->trim);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);
     CHECK(vol->check(mount,0,&repair_errors)==IFS_FS_CORRUPT && repair_errors);
     CHECK(vol->repair(mount,0,&repaired)==IFS_FS_ACCESS && !repaired);
+    CHECK(vol->trim(mount,0,m.bytes)==IFS_FS_ACCESS && !m.discards);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
     CHECK(vol->repair(mount,1,&repaired)==IFS_FS_INVALID && !repaired);
@@ -133,9 +149,21 @@ int main(int argc,char **argv)
     CHECK(vol->check(mount,0,&repair_errors)==IFS_FS_OK && !repair_errors);
     const unsigned repair_writes=m.writes;
     CHECK(vol->repair(mount,0,&repaired)==IFS_FS_OK && !repaired && m.writes==repair_writes);
+    CHECK(vol->trim(mount,0,m.bytes)==IFS_FS_UNSUPPORTED && !m.discards);
     CHECK(core->unmount(mount)==IFS_FS_OK);
+    h.capabilities|=IFS_FS_HOST_DISCARD;h.discard=discard_free;
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
     CHECK(vol->check(mount,0,&repair_errors)==IFS_FS_OK && !repair_errors);
+    CHECK(vol->trim(mount,m.bytes,1)==IFS_FS_INVALID && !m.discards);
+    CHECK(vol->trim(mount,0,4096)==IFS_FS_OK && !m.discards);
+    CHECK(vol->trim(mount,0,m.bytes)==IFS_FS_OK && m.discards==1 &&
+          m.discard_at==7u*4096u && m.discard_bytes==m.bytes-8u*4096u);
+    CHECK(vol->trim(mount,7u*4096u+1u,8192u)==IFS_FS_OK && m.discards==2 &&
+          m.discard_at==8u*4096u && m.discard_bytes==4096u);
+    m.fail_discard=1;
+    CHECK(vol->trim(mount,0,m.bytes)==IFS_FS_IO_ERROR && m.discards==3);
+    m.fail_discard=0;
+    CHECK(m.writes==repair_writes);
     CHECK(core->create && core->write);
     CHECK(meta->set);
     const IfsFsStreamsOpsV2 *streams=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_STREAMS);
@@ -172,6 +200,10 @@ int main(int argc,char **argv)
             CHECK(core->write(mount,path,(uint64_t)phase*sizeof(payload),
                               payload,sizeof(payload))==IFS_FS_OK);
         }
+    /* The independent host bitmap check must still pass after real file
+     * allocation and fragmentation. */
+    unsigned before_discard=m.discards;
+    CHECK(vol->trim(mount,0,m.bytes)==IFS_FS_OK && m.discards>before_discard);
     const char resource[]="com.apple.ResourceFork";
     char stream_name[64];uint32_t stream_bytes=0;
     CHECK(streams->list(mount,"/test00.bin",0,stream_name,sizeof(stream_name),&stream_bytes)==IFS_FS_END);

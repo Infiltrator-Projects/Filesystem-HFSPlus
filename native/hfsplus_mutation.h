@@ -1209,6 +1209,55 @@ int hfsplus_catalog_repair_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *repai
     hp_dispose(x);h->release(h->context,x);
     return rc;
 }
+/* Issue discard only for fully verified free allocation runs. Never
+ * infer free space from catalogue absence or discard partially free
+ * physical sectors. No filesystem metadata is changed. */
+int hfsplus_catalog_trim_v2(HfsPlusCatalogV2 *v,uint64_t offset,uint64_t length)
+{
+    if(!v||!v->host)return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    if(!length||offset>h->volume_bytes||length>h->volume_bytes-offset)return IFS_FS_INVALID;
+    if(v->mutation_fault)return IFS_FS_IO_ERROR;
+    if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
+    if(!(h->capabilities&IFS_FS_HOST_EXCLUSIVE)||!(h->capabilities&IFS_FS_HOST_DURABLE))
+        return IFS_FS_ACCESS;
+    if(!(h->capabilities&IFS_FS_HOST_DISCARD)||!h->discard)return IFS_FS_UNSUPPORTED;
+    HfsPlusCatalogV2 fresh={0};
+    int rc=hfsplus_catalog_open_v2(h,&fresh);
+    if(rc)return rc;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));
+    if(!x){hfsplus_catalog_close_v2(&fresh);return IFS_FS_NO_MEMORY;}
+    memset(x,0,sizeof(*x));
+    rc=hp_load(x,&fresh,0);
+    if(!rc&&rd32(x->vh+444))rc=IFS_FS_UNSUPPORTED;
+    if(!rc)rc=hp_check_namespace(x);
+    int issued=0;
+    if(!rc){
+        uint64_t first=offset/x->unit+(offset%x->unit!=0);
+        uint64_t end=(offset+length)/x->unit;
+        if(end>x->blocks)end=x->blocks;
+        const uint64_t align=h->physical_sector_bytes;
+        for(uint64_t b=first;b<end;){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+            if(hp_bit(x->map,(uint32_t)b)){++b;continue;}
+            uint64_t begin=b++;
+            while(b<end&&!hp_bit(x->map,(uint32_t)b)){
+                if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+                ++b;
+            }
+            if(rc)break;
+            uint64_t at=begin*x->unit,limit=b*x->unit;
+            at+=((align-at%align)%align);
+            limit-=limit%align;
+            if(at>=limit)continue;
+            issued=1;
+            if(h->discard(h->context,at,limit-at)){rc=IFS_FS_IO_ERROR;break;}
+        }
+    }
+    if(issued&&h->flush(h->context)&&!rc)rc=IFS_FS_IO_ERROR;
+    hp_dispose(x);h->release(h->context,x);hfsplus_catalog_close_v2(&fresh);
+    return rc;
+}
 int hfsplus_catalog_check_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *errors,int scrub)
 {
     if(!errors)return IFS_FS_INVALID;
