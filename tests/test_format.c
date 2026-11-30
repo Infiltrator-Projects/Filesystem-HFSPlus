@@ -153,6 +153,27 @@ int main(int argc,char **argv)
     CHECK(core->stat(mount,"/",&entry)==IFS_FS_OK && entry.type==IFS_FS_ENTRY_DIRECTORY);
     CHECK(core->directory_entry(mount,"/",0u,&entry)==IFS_FS_END);
     CHECK(vol->format(&h,variant,"NativeHFS",0u)==IFS_FS_BUSY);
+    CHECK(vol->resize&&vol->resize(mount,m.bytes/2,0)==IFS_FS_ACCESS);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK);
+    unsigned resize_writes=m.writes;
+    CHECK(vol->resize(mount,m.bytes/2+1,0)==IFS_FS_INVALID&&m.writes==resize_writes);
+    CHECK(vol->resize(mount,m.bytes+4096,0)==IFS_FS_INVALID&&m.writes==resize_writes);
+    CHECK(vol->resize(mount,m.bytes/2,0)==IFS_FS_OK);
+    CHECK(vol->query(mount,&info)==IFS_FS_OK&&info.total_bytes==m.bytes/2&&info.free_bytes==m.bytes/2-8u*4096u);
+    uint8_t resize_header[512],resize_alt[512],retired[512];
+    CHECK(pread(m.fd,resize_header,sizeof(resize_header),1024)==(ssize_t)sizeof(resize_header));
+    CHECK(pread(m.fd,resize_alt,sizeof(resize_alt),(off_t)(m.bytes/2-1024))==(ssize_t)sizeof(resize_alt));
+    CHECK(!memcmp(resize_header,resize_alt,sizeof(resize_header)));
+    CHECK(pread(m.fd,retired,sizeof(retired),(off_t)(m.bytes-1024))==(ssize_t)sizeof(retired));
+    for(unsigned i=0;i<sizeof(retired);++i)CHECK(!retired[i]);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK&&info.total_bytes==m.bytes/2);
+    uint64_t resize_errors=0;
+    CHECK(vol->check(mount,0,&resize_errors)==IFS_FS_OK&&!resize_errors);
+    CHECK(vol->resize(mount,m.bytes,0)==IFS_FS_OK);
+    CHECK(vol->query(mount,&info)==IFS_FS_OK&&info.total_bytes==m.bytes&&info.free_bytes==m.bytes-8u*4096u);
+    CHECK(vol->check(mount,0,&resize_errors)==IFS_FS_OK&&!resize_errors);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     /* Inject independently visible stale redundant counters while unmounted.
      * The clean namespace and complete allocation ownership remain intact. */

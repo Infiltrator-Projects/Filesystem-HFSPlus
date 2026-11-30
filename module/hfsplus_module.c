@@ -1104,6 +1104,22 @@ static int trim_volume(void *volume,uint64_t offset,uint64_t length)
     }
     return release_mount(slot,hfsplus_catalog_trim_v2(&slot->catalog,offset,length));
 }
+static int resize_volume(void *volume,uint64_t bytes,uint32_t flags)
+{
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if(slot->host.capabilities&IFS_FS_HOST_READ_ONLY)return release_mount(slot,IFS_FS_ACCESS);
+    if(slot->embedded_base)return release_mount(slot,IFS_FS_UNSUPPORTED);
+    if(slot->relocation_plan)return release_mount(slot,IFS_FS_BUSY);
+    for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i)
+        if(slot->handles[i].token)return release_mount(slot,IFS_FS_BUSY);
+    rc=hfsplus_catalog_resize_v2(&slot->catalog,bytes,flags);
+    if(!rc){
+        slot->info.total_bytes=(uint64_t)slot->catalog.blocks*slot->catalog.block_bytes;
+        slot->info.free_bytes=(uint64_t)slot->catalog.free_blocks*slot->catalog.block_bytes;
+        ++slot->namespace_epoch;
+    }
+    return release_mount(slot,rc);
+}
 static int sync_volume(void *volume)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
@@ -1139,12 +1155,12 @@ static const IfsFsVolumeOpsV2 volume_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsVolumeOpsV2),
              IFS_FS_GROUP_VOLUME,0u,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SCRUB|IFS_FS_VOLUME_REPAIR|IFS_FS_VOLUME_TRIM
+             |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SCRUB|IFS_FS_VOLUME_REPAIR|IFS_FS_VOLUME_TRIM|IFS_FS_VOLUME_RESIZE
 #endif
     },
     .query=query_volume,.label=volume_label
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.format=format_volume,.set_label=set_volume_label,.sync=sync_volume,.check=check_volume,.scrub=scrub_volume,.repair=repair_volume,.trim=trim_volume
+    ,.format=format_volume,.set_label=set_volume_label,.sync=sync_volume,.check=check_volume,.scrub=scrub_volume,.repair=repair_volume,.trim=trim_volume,.resize=resize_volume
 #endif
 };
 static const IfsFsGroupHeaderV2 *query(

@@ -916,6 +916,69 @@ static int hp_commit(HpTxn *x)
     }
     return hp_reload_commit(x);
 }
+/* Resize the actual allocation geometry, not the enclosing host media.
+ * The old alternate header is retired and the new header and bitmap are
+ * committed with the catalogue/extents transaction. A tail containing live
+ * extents requires a separate relocation pass. Journal replay currently
+ * assumes unchanged volume geometry, so journalled resize is not attempted. */
+int hfsplus_catalog_resize_v2(HfsPlusCatalogV2 *v,uint64_t bytes,uint32_t flags)
+{
+    if(!v||!v->host||flags||!v->block_bytes||bytes%v->block_bytes||
+       bytes<4096u||bytes>v->host->volume_bytes||
+       bytes/v->block_bytes>UINT32_MAX)return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
+    if(v->journalled)return IFS_FS_UNSUPPORTED;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
+    memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);
+    const uint32_t wanted=(uint32_t)(bytes/v->block_bytes);
+    if(rc||wanted==v->blocks)goto done;
+    const uint32_t oldblocks=x->blocks;
+    const uint64_t oldalt=x->alt,newalt=bytes-1024u;
+    const uint32_t oldtail=(uint32_t)(oldalt/x->unit),newtail=(uint32_t)(newalt/x->unit);
+    const uint32_t front=(1536u+x->unit-1u)/x->unit;
+    if(newtail<front){rc=IFS_FS_NO_SPACE;goto done;}
+    /* Exclude only the old reserved header blocks from the tail test.
+     * All other allocated blocks must still fit before the new header. */
+    if(newtail<oldtail)for(uint32_t b=newtail;b<oldtail;++b){
+        if(hp_cancel(x)){rc=IFS_FS_BUSY;goto done;}
+        if(hp_bit(x->map,b)){rc=IFS_FS_NO_SPACE;goto done;}
+    }
+    uint32_t mapbytes=wanted/8u+(wanted%8u!=0u);
+    uint8_t *map=hp_alloc(x,mapbytes);
+    if(!map){rc=IFS_FS_NO_MEMORY;goto done;}
+    memset(map,0,mapbytes);
+    uint32_t keep=oldtail<wanted?oldtail:wanted;
+    for(uint32_t b=0;b<keep;++b)if(hp_bit(x->map,b))hp_set(map,b,1);
+    for(uint32_t b=newtail;b<wanted;++b)hp_set(map,b,1);
+    if(wanted%8u)map[mapbytes-1u]|=(uint8_t)(0xffu>>(wanted%8u));
+    hp_free(x,x->map);x->map=map;x->mapbytes=mapbytes;
+    x->blocks=wanted;x->alt=newalt;hp32(x->vh+44,wanted);
+    if(rd32(x->vh+52)>=wanted)hp32(x->vh+52,front);
+    /* Save the pre-existing bytes at the new alternate-header position
+     * for the commit rollback. The old header's sector is independently
+     * covered by the staged before-image. */
+    rc=hp_read(x,newalt,x->oldalt,512);
+    if(!rc)rc=hp_stage(x,oldalt,NULL,512);
+    if(!rc&&x->bf.size<mapbytes){
+        uint32_t need=mapbytes/x->unit+(mapbytes%x->unit!=0u);
+        if(need<x->bf.blocks)need=x->bf.blocks;
+        rc=hp_resize(x,&x->bf,need,x->blocks,1);
+        if(!rc){x->bf.size=(uint64_t)x->bf.blocks*x->unit;rc=hp_putfork(x,6,0,x->vh+112,&x->bf);}
+    }
+    /* Allocation-file padding is reserved, not available allocation space. */
+    if(!rc&&wanted<oldblocks){
+        uint8_t pad[4096];memset(pad,0xff,sizeof(pad));
+        for(uint64_t at=mapbytes;at<x->bf.size&&!rc;){
+            if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
+            uint32_t n=x->bf.size-at>sizeof(pad)?sizeof(pad):(uint32_t)(x->bf.size-at);
+            rc=hp_fstage(x,&x->bf,at,pad,n);at+=n;
+        }
+    }
+    if(!rc){x->verify_patches=1;rc=hp_commit(x);}
+done:
+    hp_dispose(x);h->release(h->context,x);return rc;
+}
 static uint32_t hp_makekey(uint8_t *p,uint32_t parent,const uint8_t *name,uint16_t n)
 {hp16(p,6u+2u*n);hp32(p+2,parent);hp16(p+6,n);if(n)memcpy(p+8,name,2u*n);return 8u+2u*n;}
 static HpRec *hp_find(HpTxn *x,uint32_t parent,const uint8_t *name,uint16_t n)
