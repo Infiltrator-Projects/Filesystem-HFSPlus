@@ -495,20 +495,27 @@ static int hp_attr_load(HpTxn *x)
     }
 done:hp_free(x,node);return rc;
 }
-static int hp_journal_name(HpTxn *x,uint32_t parent,const uint8_t *name,uint16_t n)
+static int hp_journal_name(const HfsPlusCatalogV2 *v,uint32_t parent,const uint8_t *name,uint16_t n)
 {
-    if(!x->v->journalled||parent!=2)return 0;
+    if(!v->journalled||parent!=2)return 0;
     static const char *const names[]={".journal",".journal_info_block"};
     uint8_t key[510];
     for(unsigned i=0;i<2;++i){
         uint16_t len=0;
         if(!hp_name_encode(names[i],strlen(names[i]),key,&len)&&
-           !hp_name_compare(key,len,name,n,x->v->case_sensitive))return (int)i+1;
+           !hp_name_compare(key,len,name,n,v->case_sensitive))return (int)i+1;
     }
     return 0;
 }
+int hfsplus_catalog_reserved_path_v2(const HfsPlusCatalogV2 *v,const char *path)
+{
+    if(!v||!v->journalled||!path||path[0]!='/')return 0;
+    size_t n=0;while(path[n+1]&&path[n+1]!='/'&&n<1020)++n;
+    uint8_t key[510];uint16_t len=0;
+    return n&&n<1020&&!hp_name_encode(path+1,n,key,&len)&&hp_journal_name(v,2,key,len);
+}
 static int hp_journal_reserved(HpTxn *x,HpRec *r)
-{return hp_journal_name(x,rd32(r->raw+2),r->raw+8,rd16(r->raw+6));}
+{return hp_journal_name(x->v,rd32(r->raw+2),r->raw+8,rd16(r->raw+6));}
 static int hp_validate_journal_files(HpTxn *x)
 {
     if(!x->v->journalled)return IFS_FS_OK;
@@ -924,7 +931,7 @@ static int hp_path(HpTxn *x,const char *path,int parent_only,uint32_t *parent,ui
         size_t len=(size_t)(end-p);
         if(!len||(len==1&&p[0]=='.')||(len==2&&p[0]=='.'&&p[1]=='.'))return IFS_FS_INVALID;
         int rc=hp_name_encode(p,len,name,n);if(rc)return rc;
-        if(hp_journal_name(x,*parent,name,*n))return IFS_FS_ACCESS;
+        if(hp_journal_name(x->v,*parent,name,*n))return IFS_FS_ACCESS;
         HpRec *r=hp_find(x,*parent,name,*n);
         if(!*end){*out=r;return parent_only||r?IFS_FS_OK:IFS_FS_NOT_FOUND;}
         if(!r||rd16(hp_value(r))!=1)return IFS_FS_NOT_FOUND;

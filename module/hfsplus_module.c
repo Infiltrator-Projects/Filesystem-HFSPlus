@@ -368,6 +368,7 @@ static int truncate_file(void *volume,const char *path,uint64_t length)
 static int remove_file(void *volume,const char *path)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if(hfsplus_catalog_reserved_path_v2(&slot->catalog,path))return release_mount(slot,IFS_FS_ACCESS);
     uint32_t id,type;
     rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
     if(!rc&&object_open(slot,id))rc=IFS_FS_BUSY;
@@ -377,6 +378,7 @@ static int remove_file(void *volume,const char *path)
 static int rename_file(void *volume,const char *from,const char *to)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
+    if(hfsplus_catalog_reserved_path_v2(&slot->catalog,from)||hfsplus_catalog_reserved_path_v2(&slot->catalog,to))return release_mount(slot,IFS_FS_ACCESS);
     uint32_t src,dst,type;
     rc=hfsplus_catalog_identity_v2(&slot->catalog,from,&src,&type);
     if(!rc){
