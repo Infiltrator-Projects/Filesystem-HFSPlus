@@ -104,7 +104,33 @@ int main(int argc,char **argv)
     CHECK(core->directory_entry(mount,"/",0u,&entry)==IFS_FS_END);
     CHECK(vol->format(&h,variant,"NativeHFS",0u)==IFS_FS_BUSY);
     CHECK(core->unmount(mount)==IFS_FS_OK);
+    /* Inject independently visible stale redundant counters while unmounted.
+     * The clean namespace and complete allocation ownership remain intact. */
+    unsigned char bogus[4]={0,0,0,99};
+    CHECK(pwrite(m.fd,bogus,4,1024+32)==4);
+    CHECK(pwrite(m.fd,bogus,4,1024+36)==4);
+    CHECK(pwrite(m.fd,bogus,4,(off_t)(m.bytes-1024u+32u))==4);
+    CHECK(pwrite(m.fd,bogus,4,(off_t)(m.bytes-1024u+36u))==4);
+    /* Native formatter places the root record in the second catalogue node:
+     * catalogue begins at block 3, node size 8192, record starts at 14,
+     * key is 8+2*9 bytes and folder valence is four bytes into its value. */
+    CHECK(pwrite(m.fd,bogus,4,3u*4096u+8192u+14u+26u+4u)==4);
+    CHECK(fsync(m.fd)==0);
+    uint64_t repaired=UINT64_MAX,repair_errors=0;
+    CHECK(vol->repair);
+    CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);
+    CHECK(vol->check(mount,0,&repair_errors)==IFS_FS_CORRUPT && repair_errors);
+    CHECK(vol->repair(mount,0,&repaired)==IFS_FS_ACCESS && !repaired);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
+    CHECK(vol->repair(mount,1,&repaired)==IFS_FS_INVALID && !repaired);
+    CHECK(vol->repair(mount,0,&repaired)==IFS_FS_OK && repaired==3);
+    CHECK(vol->check(mount,0,&repair_errors)==IFS_FS_OK && !repair_errors);
+    const unsigned repair_writes=m.writes;
+    CHECK(vol->repair(mount,0,&repaired)==IFS_FS_OK && !repaired && m.writes==repair_writes);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
+    CHECK(vol->check(mount,0,&repair_errors)==IFS_FS_OK && !repair_errors);
     CHECK(core->create && core->write);
     CHECK(meta->set);
     const IfsFsStreamsOpsV2 *streams=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_STREAMS);

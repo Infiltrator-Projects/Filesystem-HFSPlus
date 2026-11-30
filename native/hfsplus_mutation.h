@@ -1092,7 +1092,9 @@ int hfsplus_catalog_hardlink_v2(HfsPlusCatalogV2 *v,const char *existing,const c
 /* Verify the actual native CNID graph, not a reconstructed directory
  * listing. File threads are optional only when their flag is clear;
  * folder threads are mandatory. Exact UTF-16 key bytes must match. */
-static int hp_check_namespace(HpTxn *x)
+/* Only redundant counters may be reconciled here. All structural
+ * invariants must pass before the transaction is committed. */
+static int hp_check_namespace_counts(HpTxn *x,uint64_t *repairs)
 {
     uint32_t files=0,folders=0;
     for(uint32_t i=0;i<x->cat.n;++i){
@@ -1133,12 +1135,50 @@ static int hp_check_namespace(HpTxn *x)
                     ++count;if(rd16(hp_value(child))==1)++subfolders;
                 }
             }
-            if(rd32(d+4)!=count||((rd16(d+2)&16u)&&rd32(d+84)!=subfolders))return IFS_FS_CORRUPT;
+            if(rd32(d+4)!=count){
+                if(!repairs)return IFS_FS_CORRUPT;
+                hp32(hp_value(r)+4,count);++*repairs;
+            }
+            if((rd16(d+2)&16u)&&rd32(d+84)!=subfolders){
+                if(!repairs)return IFS_FS_CORRUPT;
+                hp32(hp_value(r)+84,subfolders);++*repairs;
+            }
             if(id!=2)++folders;
         }else if(type==2)++files;
         else return IFS_FS_CORRUPT;
     }
-    return files==rd32(x->vh+32)&&folders==rd32(x->vh+36)?IFS_FS_OK:IFS_FS_CORRUPT;
+    if(files!=rd32(x->vh+32)){
+        if(!repairs)return IFS_FS_CORRUPT;
+        hp32(x->vh+32,files);++*repairs;
+    }
+    if(folders!=rd32(x->vh+36)){
+        if(!repairs)return IFS_FS_CORRUPT;
+        hp32(x->vh+36,folders);++*repairs;
+    }
+    return IFS_FS_OK;
+}
+static int hp_check_namespace(HpTxn *x)
+{return hp_check_namespace_counts(x,NULL);}
+int hfsplus_catalog_repair_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *repairs)
+{
+    if(!repairs)return IFS_FS_INVALID;
+    *repairs=0;
+    if(!v||!v->host||flags)return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));
+    if(!x)return IFS_FS_NO_MEMORY;
+    memset(x,0,sizeof(*x));
+    int rc=hp_load(x,v,0);
+    uint64_t count=0;
+    if(!rc&&rd32(x->vh+444))rc=IFS_FS_UNSUPPORTED;
+    if(!rc)rc=hp_check_namespace_counts(x,&count);
+    if(!rc&&count){
+        x->verify_patches=1;
+        rc=hp_commit(x);
+    }
+    if(!rc)*repairs=count;
+    hp_dispose(x);h->release(h->context,x);
+    return rc;
 }
 int hfsplus_catalog_check_v2(HfsPlusCatalogV2 *v,uint32_t flags,uint64_t *errors,int scrub)
 {
