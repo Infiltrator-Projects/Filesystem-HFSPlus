@@ -365,7 +365,7 @@ static int map_file(void *volume,const char *path,uint64_t first,
     rc=hfsplus_catalog_map_v2(&slot->catalog,path,first,out,capacity,count);
     if(!rc&&slot->embedded_base)
         for(uint32_t i=0;i<*count;++i)
-            if(!(out[i].flags&IFS_FS_EXTENT_HOLE))out[i].physical_offset+=slot->embedded_base;
+            out[i].physical_offset+=slot->embedded_base;
     return release_mount(slot,rc);
 }
 static int map_allocation(void *volume,uint64_t first,
