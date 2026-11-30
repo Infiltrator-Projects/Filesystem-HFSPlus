@@ -462,7 +462,7 @@ typedef struct {
     uint32_t parent,id,owner,group,created,modified,accessed,changed;
     uint16_t mode,utf16_length;
     uint8_t utf16[510];
-    uint32_t type,special,stub;
+    uint32_t type,special,stub,compressed;
     HfsPlusForkV2 fork,resource;
 } HfsPlusEntry;
 static int decode_record(const uint8_t *node,uint32_t node_bytes,
@@ -500,7 +500,7 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
          * attributes; hardlinks redirect to the private inode directory.
          * Neither can safely be treated as an ordinary data fork without
          * the matching native attribute/hardlink engine. */
-        if(data[41u]&0x20u)return IFS_FS_UNSUPPORTED;
+        e->compressed=(data[41u]&0x20u)!=0;
         e->stub=rd32(data+48u)==0x686c6e6bu && rd32(data+52u)==0x6866732bu;
         e->special=rd32(data+44u);
         if(e->stub){
@@ -867,16 +867,113 @@ static int lookup(const HfsPlusCatalogV2 *v,const char *path,HfsPlusEntry *e)
     }
     return IFS_FS_INVALID;
 }
-static int emit(const HfsPlusEntry *e,IfsFsEntryV2 *dst)
+#include "hfsplus_decmpfs.h"
+/* Read the native inline decmpfs attribute directly from the attribute
+ * B-tree. Journal overlay reads and native overflow extents are shared
+ * with the ordinary catalogue reader. */
+static int hp_decmpfs_attr(const HfsPlusCatalogV2 *v,uint32_t id,uint8_t *out,uint32_t *bytes)
+{
+    *bytes=0;
+    uint8_t vh[512],head[64];int rc=catalog_read_bytes(v,1024,vh,sizeof(vh));if(rc)return rc;
+    HfsPlusForkV2 f;parse_fork(vh+352,&f);f.owner=8;
+    if(f.length<512u)return IFS_FS_CORRUPT;
+    rc=validate_extent_allocation(v,&f);if(rc)return rc;
+    rc=fork_read_raw(v,&f,0,head,sizeof(head));if(rc)return rc;
+    uint32_t size=rd16(head+32),nodes=rd32(head+36),cur=rd32(head+24),prev=0;
+    if(head[8]!=1u||size<512u||size>32768u||(size&(size-1u))||
+       !nodes||(uint64_t)nodes*size>f.length||!cur||cur>=nodes)return IFS_FS_CORRUPT;
+    uint8_t *node=v->host->allocate(v->host->context,size);if(!node)return IFS_FS_NO_MEMORY;
+    static const char name[]="com.apple.decmpfs";
+    uint32_t found=0;
+    for(uint32_t seen=0;cur;++seen){
+        if(v->host->cancelled&&v->host->cancelled(v->host->context)){rc=IFS_FS_BUSY;break;}
+        if(seen>=nodes||cur>=nodes){rc=IFS_FS_CORRUPT;break;}
+        rc=fork_read_raw(v,&f,(uint64_t)cur*size,node,size);if(rc)break;
+        uint32_t count=rd16(node+10);
+        if(node[8]!=0xffu||node[9]!=1u||rd32(node+4)!=prev||!count||
+           (count+1u)*2u>size-14u){rc=IFS_FS_CORRUPT;break;}
+        for(uint32_t j=0;j<count;++j){
+            uint32_t a=rd16(node+size-2u*(j+1u)),z=rd16(node+size-2u*(j+2u));
+            if(a<14u||z<=a||z>size-2u*(count+1u)||z-a<30u){rc=IFS_FS_CORRUPT;break;}
+            const uint8_t *r=node+a;uint32_t key=2u+rd16(r),units=rd16(r+12);
+            if(rd16(r+2)||!units||units>127u||key!=14u+2u*units||key+16u>z-a){rc=IFS_FS_CORRUPT;break;}
+            if(rd32(r+4)!=id||units!=sizeof(name)-1u)continue;
+            unsigned equal=1;
+            for(unsigned k=0;k<sizeof(name)-1u;++k)if(rd16(r+14u+2u*k)!=(uint8_t)name[k]){equal=0;break;}
+            if(!equal)continue;
+            if(found++){rc=IFS_FS_CORRUPT;break;}
+            const uint8_t *d=r+key;
+            if(rd32(d)!=0x10u){rc=IFS_FS_UNSUPPORTED;break;}
+            uint32_t n=rd32(d+12);
+            if(rd32(r+8)||rd32(d+4)||rd32(d+8)||n<16u||n>3802u||
+               n>z-a-key-16u||z-a-key-16u-n!=(n&1u)){rc=IFS_FS_CORRUPT;break;}
+            memcpy(out,d+16,n);*bytes=n;
+        }
+        if(rc)break;
+        prev=cur;cur=rd32(node);
+    }
+    v->host->release(v->host->context,node);
+    if(!rc&&!found)rc=IFS_FS_CORRUPT;
+    if(rc)*bytes=0;
+    return rc;
+}
+static int hp_decmpfs(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
+                      uint64_t offset,void *dst,uint32_t n,uint64_t *size,int read)
+{
+    if(e->type!=IFS_FS_ENTRY_FILE||e->fork.length||e->fork.total_blocks)return IFS_FS_CORRUPT;
+    uint8_t *attr=v->host->allocate(v->host->context,3802u);
+    if(!attr)return IFS_FS_NO_MEMORY;
+    uint32_t bytes=0;int rc=hp_decmpfs_attr(v,e->id,attr,&bytes);
+    uint64_t logical=0;
+    if(!rc){
+        if(journal_u32(attr,1)!=0x636d7066u)rc=IFS_FS_CORRUPT;
+        else{
+            uint32_t type=journal_u32(attr+4,1);logical=journal_u64(attr+8,1);
+            const uint8_t *data=attr+16;uint32_t payload=bytes-16u;
+            if(type==1u||(type==3u&&payload&&(data[0]&15u)==15u)){
+                if(type==3u){++data;--payload;}
+                if(logical!=payload)rc=IFS_FS_CORRUPT;
+                else if(read){
+                    if(offset>logical||n>logical-offset||(!dst&&n))rc=IFS_FS_INVALID;
+                    else if(n)memcpy(dst,data+(size_t)offset,n);
+                }
+            }else if(type==3u){
+                /* A 3802-byte inline DEFLATE stream cannot legitimately
+                 * expand beyond 4 MiB (maximum 258-byte match per two bits). */
+                if(logical>4u*1024u*1024u||payload<6u)rc=IFS_FS_CORRUPT;
+                else if(read){
+                    if(offset>logical||n>logical-offset||(!dst&&n))rc=IFS_FS_INVALID;
+                    else{
+                        uint8_t *decoded=v->host->allocate(v->host->context,logical?(size_t)logical:1u);
+                        if(!decoded)rc=IFS_FS_NO_MEMORY;
+                        else{
+                            rc=hp_zlib(data,payload,decoded,(uint32_t)logical);
+                            if(!rc&&n)memcpy(dst,decoded+(size_t)offset,n);
+                            v->host->release(v->host->context,decoded);
+                        }
+                    }
+                }
+            }else if(type==4u||type==7u||type==8u||type==9u||type==10u||type==11u||type==12u){
+                if(read)rc=IFS_FS_UNSUPPORTED;
+            }else rc=IFS_FS_UNSUPPORTED;
+        }
+    }
+    v->host->release(v->host->context,attr);
+    if(!rc&&size)*size=logical;
+    return rc;
+}
+static int emit(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,IfsFsEntryV2 *dst)
 {
     if(!dst || dst->structure_bytes<sizeof(*dst) ||
        !dst->name)return IFS_FS_INVALID;
+    uint64_t logical=e->fork.length;
+    if(e->compressed){int rc=hp_decmpfs(v,e,0,NULL,0,&logical,0);if(rc)return rc;}
     uint32_t written=0u;
     int rc=simple_name(e,dst->name,dst->name_capacity,&written);
     if(rc!=IFS_FS_OK)return rc;
     dst->type=e->type;
     dst->name_bytes=written;
-    dst->size_bytes=(e->type==IFS_FS_ENTRY_FILE||e->type==IFS_FS_ENTRY_LINK)?e->fork.length:0u;
+    dst->size_bytes=(e->type==IFS_FS_ENTRY_FILE||e->type==IFS_FS_ENTRY_LINK)?logical:0u;
     dst->attributes=0;
     return IFS_FS_OK;
 }
@@ -929,7 +1026,7 @@ int hfsplus_catalog_stat_v2(const HfsPlusCatalogV2 *v,const char *path,
         record.utf16[0]=0;record.utf16[1]='/';
         record.utf16_length=1;
     }
-    return emit(&record,out);
+    return emit(v,&record,out);
 }
 int hfsplus_catalog_list_v2(const HfsPlusCatalogV2 *v,const char *path,
                             uint32_t index,IfsFsEntryV2 *out)
@@ -942,7 +1039,7 @@ int hfsplus_catalog_list_v2(const HfsPlusCatalogV2 *v,const char *path,
     rc=catalog_scan(v,&scan);
     if(rc==IFS_FS_NOT_FOUND)return IFS_FS_END;
     if(!rc)rc=resolve_hardlink(v,&scan.result);
-    return rc==IFS_FS_OK?emit(&scan.result,out):rc;
+    return rc==IFS_FS_OK?emit(v,&scan.result,out):rc;
 }
 int hfsplus_catalog_read_v2(const HfsPlusCatalogV2 *v,const char *path,
                             uint64_t offset,void *dst,uint32_t n)
@@ -951,6 +1048,7 @@ int hfsplus_catalog_read_v2(const HfsPlusCatalogV2 *v,const char *path,
     int rc=lookup(v,path,&file);
     if(rc!=IFS_FS_OK)return rc;
     if(file.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+    if(file.compressed)return hp_decmpfs(v,&file,offset,dst,n,NULL,1);
     rc=validate_extent_allocation(v,&file.fork);
     if(rc!=IFS_FS_OK)return rc;
     return fork_read_raw(v,&file.fork,offset,dst,n);
@@ -993,6 +1091,7 @@ int hfsplus_catalog_map_v2(const HfsPlusCatalogV2 *v,const char *path,
     int rc=lookup(v,path,&file);
     if(rc!=IFS_FS_OK)return rc;
     if(file.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+    if(file.compressed)return IFS_FS_UNSUPPORTED;
     rc=validate_extent_allocation(v,&file.fork);
     if(rc!=IFS_FS_OK)return rc;
     HfsPlusExtentV2 *all=NULL;uint32_t n=0;
@@ -1035,8 +1134,11 @@ int hfsplus_catalog_read_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint64_t of
     if(cap&&!data)return IFS_FS_INVALID;
     HfsPlusEntry e;int rc=hp_lookup_id(v,id,&e);if(rc)return rc;
     if(e.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
-    if(off>=e.fork.length||!cap)return IFS_FS_OK;
-    if(cap>e.fork.length-off)cap=(uint32_t)(e.fork.length-off);
+    uint64_t length=e.fork.length;
+    if(e.compressed){rc=hp_decmpfs(v,&e,0,NULL,0,&length,0);if(rc)return rc;}
+    if(off>=length||!cap)return IFS_FS_OK;
+    if(cap>length-off)cap=(uint32_t)(length-off);
+    if(e.compressed){rc=hp_decmpfs(v,&e,off,data,cap,NULL,1);if(!rc)*bytes=cap;return rc;}
     rc=validate_extent_allocation(v,&e.fork);
     if(!rc)rc=fork_read_raw(v,&e.fork,off,data,cap);
     if(!rc)*bytes=cap;
@@ -1049,7 +1151,7 @@ int hfsplus_catalog_list_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint32_t in
     HfsPlusScan scan={.parent=id,.wanted=index};rc=catalog_scan(v,&scan);
     if(rc==IFS_FS_NOT_FOUND)return IFS_FS_END;
     if(!rc)rc=resolve_hardlink(v,&scan.result);
-    return rc?rc:emit(&scan.result,out);
+    return rc?rc:emit(v,&scan.result,out);
 }
 
 /* Native resource forks have their own extent chain, including
@@ -1061,6 +1163,7 @@ int hfsplus_catalog_resource_size_v2(const HfsPlusCatalogV2 *v,const char *path,
     HfsPlusEntry e;int rc=lookup(v,path,&e);
     if(rc)return rc;
     if(e.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+    if(e.compressed)return IFS_FS_UNSUPPORTED;
     rc=validate_extent_allocation(v,&e.resource);if(rc)return rc;
     if(!e.resource.length&&!e.resource.total_blocks)return IFS_FS_NOT_FOUND;
     *size=e.resource.length;return IFS_FS_OK;
@@ -1074,6 +1177,7 @@ int hfsplus_catalog_resource_read_v2(const HfsPlusCatalogV2 *v,const char *path,
     HfsPlusEntry e;int rc=lookup(v,path,&e);
     if(rc)return rc;
     if(e.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+    if(e.compressed)return IFS_FS_UNSUPPORTED;
     rc=validate_extent_allocation(v,&e.resource);if(rc)return rc;
     if(!e.resource.length&&!e.resource.total_blocks)return IFS_FS_NOT_FOUND;
     if(offset>=e.resource.length||!n)return IFS_FS_OK;

@@ -542,6 +542,60 @@ int main(int argc,char **argv)
     CHECK(core->read(mount,"/crash",0,actual,8)==IFS_FS_OK&&!memcmp(actual,"restored",8));
     CHECK(core->unmount(mount)==IFS_FS_OK);
     close(j.fd);
+    /* Construct a real inline-compressed record independently: write an
+     * ordinary attribute, then change its disk key and BSD compressed bit.
+     * The public xattr setter must not permit manufacturing decmpfs. */
+    char compression_path[]="/tmp/hfsplus-compression-XXXXXX";
+    Media cm={.sector=m.sector,.bytes=m.bytes};
+    cm.fd=mkstemp(compression_path);CHECK(cm.fd>=0);unlink(compression_path);
+    CHECK(ftruncate(cm.fd,(off_t)cm.bytes)==0);
+    IfsFsHostRuntimeV2 ch=h,cr=ro;ch.context=&cm;cr.context=&cm;
+    CHECK(vol->format(&ch,variant,"Compression",0)==IFS_FS_OK);
+    CHECK(core->mount(&ch,&mount,&info)==IFS_FS_OK);
+    CHECK(core->create(mount,"/packed",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->create(mount,"/ordinary",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->write(mount,"/ordinary",0,"safe",4)==IFS_FS_OK);
+    const uint8_t compressed[]={0x66,0x70,0x6d,0x63,3,0,0,0,0xf0,0x0a,0,0,0,0,0,0,
+        120,156,243,75,44,201,44,75,85,72,206,207,45,40,74,45,46,78,77,81,240,112,11,86,8,200,41,45,214,83,240,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,149,27,226,114,0,169,166,213,10};
+    CHECK(meta->set_xattr(mount,"/packed","com.apple.decmpft",compressed,sizeof(compressed),0)==IFS_FS_OK);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    CHECK(pread(cm.fd,vh,512,1024)==512);
+    uint64_t attr_at=((uint64_t)vh[368]<<24|(uint64_t)vh[369]<<16|(uint64_t)vh[370]<<8|vh[371])*4096u;
+    uint64_t cat_at=((uint64_t)vh[288]<<24|(uint64_t)vh[289]<<16|(uint64_t)vh[290]<<8|vh[291])*4096u;
+    uint8_t cn[8192];CHECK(pread(cm.fd,cn,sizeof(cn),(off_t)attr_at)==sizeof(cn));
+    uint32_t leaf=(uint32_t)cn[24]<<24|(uint32_t)cn[25]<<16|(uint32_t)cn[26]<<8|cn[27];
+    CHECK(leaf==1u);
+    CHECK(pread(cm.fd,cn,sizeof(cn),(off_t)(attr_at+8192u))==sizeof(cn));
+    uint32_t start=(uint32_t)cn[8190]<<8|cn[8191];
+    CHECK(start==14u&&cn[start+14+2*16+1]=='t');
+    cn[start+14+2*16+1]='s';
+    CHECK(pwrite(cm.fd,cn,sizeof(cn),(off_t)(attr_at+8192u))==sizeof(cn));
+    CHECK(pread(cm.fd,cn,sizeof(cn),(off_t)cat_at)==sizeof(cn));
+    leaf=(uint32_t)cn[24]<<24|(uint32_t)cn[25]<<16|(uint32_t)cn[26]<<8|cn[27];
+    CHECK(leaf==1u);
+    CHECK(pread(cm.fd,cn,sizeof(cn),(off_t)(cat_at+8192u))==sizeof(cn));
+    uint32_t records=(uint32_t)cn[10]<<8|cn[11],found=0;
+    for(uint32_t i=0;i<records;++i){
+        uint32_t at=(uint32_t)cn[8192-2*(i+1)]<<8|cn[8193-2*(i+1)];
+        if(cn[at+6]||cn[at+7]!=6u)continue;
+        const char *packed="packed";unsigned equal=1;
+        for(unsigned k=0;k<6;++k)if(cn[at+8+2*k]||cn[at+9+2*k]!=(uint8_t)packed[k])equal=0;
+        if(equal){uint32_t key=2u+((uint32_t)cn[at]<<8|cn[at+1]);cn[at+key+41]|=0x20u;++found;}
+    }
+    CHECK(found==1u);
+    CHECK(pwrite(cm.fd,cn,sizeof(cn),(off_t)(cat_at+8192u))==sizeof(cn));
+    CHECK(fsync(cm.fd)==0);
+    CHECK(core->mount(&cr,&mount,&info)==IFS_FS_OK);
+    CHECK(core->stat(mount,"/packed",&entry)==IFS_FS_OK&&entry.size_bytes==2800u);
+    CHECK(core->read(mount,"/ordinary",0,actual,4)==IFS_FS_OK&&!memcmp(actual,"safe",4));
+    CHECK(core->read(mount,"/packed",0,actual,2800)==IFS_FS_OK);
+    for(unsigned k=0;k<100;++k)CHECK(!memcmp(actual+28*k,"Native compressed HFS Plus. ",28));
+    CHECK(handles->open(mount,"/packed",IFS_FS_OPEN_READ,&file)==IFS_FS_OK);
+    CHECK(handles->pread(mount,file,2790u,actual,sizeof(actual),&transferred)==IFS_FS_OK&&transferred==10u);
+    CHECK(!memcmp(actual,"HFS Plus. ",10));
+    CHECK(handles->close(mount,file)==IFS_FS_OK);
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    close(cm.fd);
     result=0;
 done:
     close(m.fd);dlclose(lib);
