@@ -247,7 +247,7 @@ typedef struct {
     uint32_t parent,id,owner,group,created,modified,accessed,changed;
     uint16_t mode,utf16_length;
     uint8_t utf16[510];
-    uint32_t type;
+    uint32_t type,special,stub;
     HfsPlusForkV2 fork,resource;
 } HfsPlusEntry;
 static int decode_record(const uint8_t *node,uint32_t node_bytes,
@@ -285,10 +285,13 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
          * attributes; hardlinks redirect to the private inode directory.
          * Neither can safely be treated as an ordinary data fork without
          * the matching native attribute/hardlink engine. */
-        if((data[41u]&0x20u) != 0u ||
-           (rd32(data+48u)==0x686c6e6bu &&
-            rd32(data+52u)==0x6866732bu))
-            return IFS_FS_UNSUPPORTED;
+        if(data[41u]&0x20u)return IFS_FS_UNSUPPORTED;
+        e->stub=rd32(data+48u)==0x686c6e6bu && rd32(data+52u)==0x6866732bu;
+        e->special=rd32(data+44u);
+        if(e->stub){
+            if(!e->special)return IFS_FS_CORRUPT;
+            for(unsigned i=88;i<248;++i)if(data[i])return IFS_FS_CORRUPT;
+        }
         if((rd16(data+42u)&0170000u)==0120000u)e->type=IFS_FS_ENTRY_LINK;
         parse_fork(data+88,&e->fork);e->fork.owner=e->id;
         parse_fork(data+168,&e->resource);e->resource.owner=e->id;e->resource.kind=255u;
@@ -390,11 +393,12 @@ typedef struct {
     const char *name;
     uint32_t name_bytes;
     HfsPlusEntry result;
-    int found,unsupported,root_record,verify_allocation;
+    int found,unsupported,root_record,verify_allocation,private_dir;
 } HfsPlusScan;
 static int matches(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
                    const HfsPlusScan *s)
 {
+    if(s->private_dir)return is_private_metadata_directory(e);
     if(s->root_record)return e->type==IFS_FS_ENTRY_DIRECTORY &&
         e->parent==1u && e->id==HFSPLUS_ROOT_CNID;
     if(s->cnid)return e->type&&e->id==s->cnid;
@@ -440,12 +444,12 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
                 }
                 continue;
             }
-            if(is_private_metadata_directory(&record))
+            if(!scan->private_dir&&is_private_metadata_directory(&record))
                 continue;
             int eq=matches(v,&record,scan);
             if(eq<0){rc=eq==-2?IFS_FS_CORRUPT:IFS_FS_UNSUPPORTED;goto done;}
             if(eq>0) {
-                if(scan->name || scan->root_record || scan->cnid) {
+                if(scan->name || scan->root_record || scan->cnid || scan->private_dir) {
                     /* The on-disk parent/name catalogue key is unique.
                      * Check subsequent leaves as well as the current leaf;
                      * accepting the first duplicate conceals corruption. */
@@ -459,7 +463,7 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
         uint32_t next=rd32(node);
         if(!next){
             rc=scan->verify_allocation ||
-                ((scan->name || scan->root_record || scan->cnid) && scan->found)?IFS_FS_OK:IFS_FS_NOT_FOUND;
+                ((scan->name || scan->root_record || scan->cnid || scan->private_dir) && scan->found)?IFS_FS_OK:IFS_FS_NOT_FOUND;
             goto done;
         }
         if(next>=v->node_count || next==current) {
@@ -556,6 +560,40 @@ int hfsplus_allocation_map_v2(HfsPlusCatalogV2 *v,uint64_t first,
     memcpy(out,page,count*sizeof(*page));*written=count;
     return IFS_FS_OK;
 }
+/* A public regular-file hardlink is a catalogue stub. Its data and BSD
+ * metadata belong to the unique native private iNode record. */
+static unsigned hp_link_name(uint32_t ref,char out[16])
+{
+    char rev[10];unsigned n=0;
+    do{rev[n++]=(char)('0'+ref%10u);ref/=10u;}while(ref);
+    memcpy(out,"iNode",5);
+    for(unsigned i=0;i<n;++i)out[5+i]=rev[n-1-i];
+    out[5+n]=0;return 5+n;
+}
+static int resolve_hardlink(const HfsPlusCatalogV2 *v,HfsPlusEntry *e)
+{
+    if(!e->stub)return IFS_FS_OK;
+    HfsPlusScan hidden={.private_dir=1};
+    int rc=catalog_scan(v,&hidden);
+    if(rc)return rc==IFS_FS_NOT_FOUND?IFS_FS_CORRUPT:rc;
+    if(e->created!=hidden.result.created){
+        HfsPlusScan root={.root_record=1};
+        rc=catalog_scan(v,&root);
+        if(rc)return rc==IFS_FS_NOT_FOUND?IFS_FS_CORRUPT:rc;
+        if(e->created!=root.result.created)return IFS_FS_CORRUPT;
+    }
+    char name[16];unsigned n=hp_link_name(e->special,name);
+    HfsPlusScan backing={.parent=hidden.result.id,.name=name,.name_bytes=n};
+    rc=catalog_scan(v,&backing);
+    if(rc)return rc==IFS_FS_NOT_FOUND?IFS_FS_CORRUPT:rc;
+    HfsPlusEntry *b=&backing.result;
+    if(b->stub||b->type!=IFS_FS_ENTRY_FILE||
+       (b->mode&0170000u)!=0100000u||!b->special)return IFS_FS_CORRUPT;
+    /* Keep the directory entry's name, but use the shared inode identity. */
+    b->parent=e->parent;b->utf16_length=e->utf16_length;
+    memcpy(b->utf16,e->utf16,sizeof(e->utf16));
+    *e=*b;return IFS_FS_OK;
+}
 static int lookup(const HfsPlusCatalogV2 *v,const char *path,HfsPlusEntry *e)
 {
     if(!v || !path || *path!='/')return IFS_FS_INVALID;
@@ -585,7 +623,7 @@ static int lookup(const HfsPlusCatalogV2 *v,const char *path,HfsPlusEntry *e)
         int rc=catalog_scan(v,&s);
         if(rc!=IFS_FS_OK)return rc;
         *e=s.result;
-        if(!*end)return IFS_FS_OK;
+        if(!*end)return resolve_hardlink(v,e);
         if(e->type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_NOT_FOUND;
         parent=e->id;part=end+1;
     }
@@ -665,6 +703,7 @@ int hfsplus_catalog_list_v2(const HfsPlusCatalogV2 *v,const char *path,
     HfsPlusScan scan={.parent=directory.id,.wanted=index};
     rc=catalog_scan(v,&scan);
     if(rc==IFS_FS_NOT_FOUND)return IFS_FS_END;
+    if(!rc)rc=resolve_hardlink(v,&scan.result);
     return rc==IFS_FS_OK?emit(&scan.result,out):rc;
 }
 int hfsplus_catalog_read_v2(const HfsPlusCatalogV2 *v,const char *path,
@@ -770,7 +809,9 @@ int hfsplus_catalog_list_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint32_t in
     HfsPlusEntry e;int rc=hp_lookup_id(v,id,&e);if(rc)return rc;
     if(e.type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_INVALID;
     HfsPlusScan scan={.parent=id,.wanted=index};rc=catalog_scan(v,&scan);
-    return rc==IFS_FS_NOT_FOUND?IFS_FS_END:rc?rc:emit(&scan.result,out);
+    if(rc==IFS_FS_NOT_FOUND)return IFS_FS_END;
+    if(!rc)rc=resolve_hardlink(v,&scan.result);
+    return rc?rc:emit(&scan.result,out);
 }
 
 /* Native resource forks have their own extent chain, including

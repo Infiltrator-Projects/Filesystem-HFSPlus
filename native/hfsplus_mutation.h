@@ -464,6 +464,10 @@ static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
     for(unsigned i=0;i<5;++i){rc=hp_getfork(x,ids[i],0,x->vh+112+80*i,fs[i]);if(rc)return rc;rc=hp_claim(x,fs[i]);if(rc)return rc;}
     rc=hp_loadtree(x,&x->ef,&x->ext,&x->et,0);if(rc)return rc;
     rc=hp_loadtree(x,&x->cf,&x->cat,&x->ct,1);if(rc)return rc;
+    /* Writable support must not treat hardlink stubs as independent files. */
+    for(uint32_t i=0;i<x->cat.n;++i){uint8_t *d=hp_value(&x->cat.r[i]);
+        if(rd16(d)==2&&rd32(d+48)==0x686c6e6bu&&rd32(d+52)==0x6866732bu)return IFS_FS_UNSUPPORTED;
+    }
     rc=hp_attr_load(x);if(rc)return rc;
     for(uint32_t i=0;i<x->cat.n;++i){
         uint8_t *d=hp_value(&x->cat.r[i]);if(rd16(d)!=2)continue;
