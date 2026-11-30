@@ -283,6 +283,68 @@ static int remove_file(void *volume,const char *path)
 static int rename_file(void *volume,const char *from,const char *to)
 {HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_rename_v2(&slot->catalog,from,to));}
 #endif
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+/* Use the conventional macOS resource-fork name for the V2 stream. */
+static const char resource_name[]="com.apple.ResourceFork";
+static int stream_list(void *volume,const char *path,uint32_t index,char *name,uint32_t capacity,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(!name||!capacity)return IFS_FS_INVALID;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    if(rc)return rc;
+    uint64_t size;
+    rc=hfsplus_catalog_resource_size_v2(&slot->catalog,path,&size);
+    if(rc==IFS_FS_NOT_FOUND){
+        IfsFsEntryV2 e={.structure_bytes=sizeof(e)};
+        char entry_name[1021];e.name=entry_name;e.name_capacity=sizeof(entry_name);
+        rc=hfsplus_catalog_stat_v2(&slot->catalog,path,&e);
+        if(!rc)rc=IFS_FS_END;
+    }
+    if(!rc&&index)rc=IFS_FS_END;
+    if(!rc){
+        if(capacity<sizeof(resource_name))rc=IFS_FS_NO_SPACE;
+        else{memcpy(name,resource_name,sizeof(resource_name));*bytes=sizeof(resource_name)-1u;}
+    }
+    return release_mount(slot,rc);
+}
+static int stream_read(void *volume,const char *path,const char *stream,uint64_t at,void *data,uint32_t n,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(!stream||!path||(!data&&n))return IFS_FS_INVALID;
+    if(strcmp(stream,resource_name))return IFS_FS_NOT_FOUND;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    return rc?rc:release_mount(slot,hfsplus_catalog_resource_read_v2(&slot->catalog,path,at,data,n,bytes));
+}
+static int stream_write(void *volume,const char *path,const char *stream,uint64_t at,const void *data,uint32_t n,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;
+    if(!stream||!path||(!data&&n))return IFS_FS_INVALID;
+    if(strcmp(stream,resource_name))return IFS_FS_NOT_FOUND;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    if(rc)return rc;
+    rc=hfsplus_catalog_resource_write_v2(&slot->catalog,path,at,data,n);
+    rc=refresh_mutation(slot,rc);if(!rc)*bytes=n;
+    return rc;
+}
+static int stream_remove(void *volume,const char *path,const char *stream)
+{
+    if(!stream||!path)return IFS_FS_INVALID;
+    if(strcmp(stream,resource_name))return IFS_FS_NOT_FOUND;
+    HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);
+    if(rc)return rc;
+    if(slot->host.capabilities&IFS_FS_HOST_READ_ONLY)return release_mount(slot,IFS_FS_ACCESS);
+    uint64_t size;rc=hfsplus_catalog_resource_size_v2(&slot->catalog,path,&size);
+    if(rc)return release_mount(slot,rc);
+    return refresh_mutation(slot,hfsplus_catalog_resource_truncate_v2(&slot->catalog,path,0));
+}
+static const IfsFsStreamsOpsV2 streams_ops={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(streams_ops),IFS_FS_GROUP_STREAMS,0u,IFS_FS_STREAM_ALL},
+    .list=stream_list,.read=stream_read,.write=stream_write,.remove=stream_remove
+};
+#endif
 static const IfsFsCoreOpsV2 core={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsCoreOpsV2),
              IFS_FS_GROUP_CORE,0u,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|
@@ -553,6 +615,9 @@ static const IfsFsGroupHeaderV2 *query(
     if(id==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
     if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
     if(id==IFS_FS_GROUP_METADATA)return &metadata_ops.header;
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+    if(id==IFS_FS_GROUP_STREAMS)return &streams_ops.header;
+#endif
     return NULL;
 }
 __attribute__((used,section(".ifsmeta")))
@@ -569,7 +634,11 @@ static const IfsFsModuleApiV2 descriptor={
     .group_mask=IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|
                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA)|
                 IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
-                IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION),
+                IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+                |IFS_FS_GROUP_BIT(IFS_FS_GROUP_STREAMS)
+#endif
+                ,
     .query_group=query
 };
 __attribute__((visibility("default")))

@@ -248,7 +248,7 @@ typedef struct {
     uint16_t mode,utf16_length;
     uint8_t utf16[510];
     uint32_t type;
-    HfsPlusForkV2 fork;
+    HfsPlusForkV2 fork,resource;
 } HfsPlusEntry;
 static int decode_record(const uint8_t *node,uint32_t node_bytes,
                          uint32_t begin,uint32_t finish,HfsPlusEntry *e)
@@ -290,6 +290,7 @@ static int decode_record(const uint8_t *node,uint32_t node_bytes,
             rd32(data+52u)==0x6866732bu))
             return IFS_FS_UNSUPPORTED;
         parse_fork(data+88,&e->fork);e->fork.owner=e->id;
+        parse_fork(data+168,&e->resource);e->resource.owner=e->id;e->resource.kind=255u;
     } else if(type==3u || type==4u) {
         e->type=0u; /* catalog thread, never returned as child */
     } else return IFS_FS_CORRUPT;
@@ -432,9 +433,7 @@ static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
                 if(record.type==IFS_FS_ENTRY_FILE) {
                     rc=validate_extent_allocation(v,&record.fork);
                     if(rc!=IFS_FS_OK)goto done;
-                    HfsPlusForkV2 resource;
-                    parse_fork(node+begin+2u+rd16(node+begin)+168u,&resource);resource.owner=record.id;resource.kind=255u;
-                    rc=validate_extent_allocation(v,&resource);
+                    rc=validate_extent_allocation(v,&record.resource);
                     if(rc!=IFS_FS_OK)goto done;
                 }
                 continue;
@@ -701,5 +700,35 @@ int hfsplus_catalog_map_v2(const HfsPlusCatalogV2 *v,const char *path,
 }
 
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+/* Native resource forks have their own extent chain, including
+ * overflow keys with fork type 0xff. They are not data-fork aliases. */
+int hfsplus_catalog_resource_size_v2(const HfsPlusCatalogV2 *v,const char *path,uint64_t *size)
+{
+    if(!size)return IFS_FS_INVALID;
+    *size=0;
+    HfsPlusEntry e;int rc=lookup(v,path,&e);
+    if(rc)return rc;
+    if(e.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+    rc=validate_extent_allocation(v,&e.resource);if(rc)return rc;
+    if(!e.resource.length&&!e.resource.total_blocks)return IFS_FS_NOT_FOUND;
+    *size=e.resource.length;return IFS_FS_OK;
+}
+int hfsplus_catalog_resource_read_v2(const HfsPlusCatalogV2 *v,const char *path,
+                                    uint64_t offset,void *dst,uint32_t n,uint32_t *read_bytes)
+{
+    if(!read_bytes)return IFS_FS_INVALID;
+    *read_bytes=0;
+    if(n&&!dst)return IFS_FS_INVALID;
+    HfsPlusEntry e;int rc=lookup(v,path,&e);
+    if(rc)return rc;
+    if(e.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+    rc=validate_extent_allocation(v,&e.resource);if(rc)return rc;
+    if(!e.resource.length&&!e.resource.total_blocks)return IFS_FS_NOT_FOUND;
+    if(offset>=e.resource.length||!n)return IFS_FS_OK;
+    if(n>e.resource.length-offset)n=(uint32_t)(e.resource.length-offset);
+    rc=fork_read_raw(v,&e.resource,offset,dst,n);
+    if(!rc)*read_bytes=n;
+    return rc;
+}
 #include "hfsplus_mutation.h"
 #endif

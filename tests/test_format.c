@@ -107,6 +107,8 @@ int main(int argc,char **argv)
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK && mount);
     CHECK(core->create && core->write);
     CHECK(meta->set);
+    const IfsFsStreamsOpsV2 *streams=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_STREAMS);
+    CHECK(streams&&streams->list&&streams->read&&streams->write&&streams->remove);
     CHECK(vol->set_label(mount,"RenamedHFS")==IFS_FS_OK);
     CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==IFS_FS_OK && !strcmp(label,"RenamedHFS"));
     CHECK(vol->set_label(mount,"")==IFS_FS_INVALID);
@@ -135,8 +137,21 @@ int main(int argc,char **argv)
             CHECK(core->write(mount,path,(uint64_t)phase*sizeof(payload),
                               payload,sizeof(payload))==IFS_FS_OK);
         }
+    const char resource[]="com.apple.ResourceFork";
+    char stream_name[64];uint32_t stream_bytes=0;
+    CHECK(streams->list(mount,"/test00.bin",0,stream_name,sizeof(stream_name),&stream_bytes)==IFS_FS_END);
+    CHECK(streams->write(mount,"/test00.bin",resource,4096,"fork",4,&stream_bytes)==IFS_FS_OK && stream_bytes==4);
+    CHECK(streams->list(mount,"/test00.bin",0,stream_name,sizeof(stream_name),&stream_bytes)==IFS_FS_OK &&
+          !strcmp(stream_name,resource) && stream_bytes==sizeof(resource)-1);
+    CHECK(streams->list(mount,"/test00.bin",1,stream_name,sizeof(stream_name),&stream_bytes)==IFS_FS_END);
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK && mount);
+    memset(actual,1,sizeof(actual));
+    CHECK(streams->read(mount,"/test00.bin",resource,0,actual,sizeof(actual),&stream_bytes)==IFS_FS_OK && stream_bytes==4096);
+    for(unsigned i=0;i<4096;++i)CHECK(actual[i]==0);
+    CHECK(streams->read(mount,"/test00.bin",resource,4096,actual,sizeof(actual),&stream_bytes)==IFS_FS_OK &&
+          stream_bytes==4 && !memcmp(actual,"fork",4));
+    CHECK(streams->remove(mount,"/test00.bin",resource)==IFS_FS_ACCESS);
     CHECK(meta->get(mount,"/",&metadata)==IFS_FS_OK && metadata.mode==0040700u &&
           metadata.owner==123u && metadata.group==456u &&
           metadata.modified_ns==1700000000000000000LL);
@@ -181,6 +196,9 @@ int main(int argc,char **argv)
     }
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK);
+    CHECK(streams->remove(mount,"/test00.bin",resource)==IFS_FS_OK);
+    CHECK(streams->list(mount,"/test00.bin",0,stream_name,sizeof(stream_name),&stream_bytes)==IFS_FS_END);
+    CHECK(streams->read(mount,"/test00.bin",resource,0,actual,sizeof(actual),&stream_bytes)==IFS_FS_NOT_FOUND);
     CHECK(core->create(mount,"/nested",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
     CHECK(core->create(mount,"/nested/child",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
     CHECK(core->create(mount,"/target",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
