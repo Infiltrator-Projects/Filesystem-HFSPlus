@@ -4,6 +4,7 @@
  * No host filesystem paths, POSIX file descriptors or kernel VFS.
  */
 #include "hfsplus_catalog_v2.h"
+#include "hfsplus_names.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -341,7 +342,7 @@ static int simple_name(const HfsPlusEntry *e,char *dst,uint32_t capacity,
         if(!cp)return IFS_FS_CORRUPT;
         uint32_t length=cp<0x80u?1u:cp<0x800u?2u:cp<0x10000u?3u:4u;
         if(length>=capacity-used)return IFS_FS_NO_SPACE;
-        if(length==1u)dst[used++]=(char)cp;
+        if(length==1u)dst[used++]=(char)(cp=='/'?':':cp);
         else if(length==2u) {
             dst[used++]=(char)(0xc0u|(cp>>6));
             dst[used++]=(char)(0x80u|(cp&0x3fu));
@@ -394,26 +395,10 @@ static int matches(const HfsPlusCatalogV2 *v,const HfsPlusEntry *e,
         e->parent==1u && e->id==HFSPLUS_ROOT_CNID;
     if(!e->type || e->parent!=s->parent)return 0;
     if(!s->name)return 1;
-    /* Compare the canonical UTF-8 bytes emitted by LIST. This guarantees
-     * that a valid non-ASCII name returned by V2 LIST can be used by V2
-     * STAT/READ, without falsely claiming unqualified Unicode collation,
-     * normalization aliases or non-ASCII case-fold equivalences. */
-    char utf8[4u*255u+1u];
-    uint32_t bytes=0u;
-    int rc=simple_name(e,utf8,sizeof(utf8),&bytes);
-    if(rc==IFS_FS_CORRUPT)return -2;
+    uint8_t encoded[510];uint16_t count=0;
+    int rc=hp_name_encode(s->name,s->name_bytes,encoded,&count);
     if(rc!=IFS_FS_OK)return -1;
-    if(bytes!=s->name_bytes)return 0;
-    for(uint32_t i=0u;i<bytes;++i) {
-        uint8_t a=(uint8_t)utf8[i];
-        uint8_t b=(uint8_t)s->name[i];
-        if(!v->case_sensitive) {
-            if(a>='A' && a<='Z')a=(uint8_t)(a+32u);
-            if(b>='A' && b<='Z')b=(uint8_t)(b+32u);
-        }
-        if(a!=b)return 0;
-    }
-    return 1;
+    return hp_name_compare(e->utf16,e->utf16_length,encoded,count,v->case_sensitive)==0;
 }
 static int catalog_scan(const HfsPlusCatalogV2 *v,HfsPlusScan *scan)
 {
@@ -581,6 +566,9 @@ static int lookup(const HfsPlusCatalogV2 *v,const char *path,HfsPlusEntry *e)
         for(size_t i=0;i<length;++i)
             if((uint8_t)part[i]<32u && part[i]!='\r')
                 return IFS_FS_INVALID;
+        uint8_t encoded[510];uint16_t units=0;
+        int name_rc=hp_name_encode(part,length,encoded,&units);
+        if(name_rc!=IFS_FS_OK)return name_rc;
         HfsPlusScan s={.parent=parent,.name=part,.name_bytes=(uint32_t)length};
         int rc=catalog_scan(v,&s);
         if(rc!=IFS_FS_OK)return rc;
@@ -748,28 +736,15 @@ static int mut_key_cmp(const HfsPlusCatalogV2 *v,const uint8_t *a,const uint8_t 
 {
     uint32_t pa=rd32(a+2),pb=rd32(b+2);
     if(pa!=pb)return pa<pb?-1:1;
-    uint32_t na=rd16(a+6),nb=rd16(b+6);
-    for(uint32_t i=0u;i<na && i<nb;++i) {
-        uint32_t ca=rd16(a+8u+2u*i),cb=rd16(b+8u+2u*i);
-        if(!v->case_sensitive) {
-            if(ca>='A' && ca<='Z')ca+=32u;
-            if(cb>='A' && cb<='Z')cb+=32u;
-        }
-        if(ca!=cb)return ca<cb?-1:1;
-    }
-    return na==nb?0:na<nb?-1:1;
+    return hp_name_compare(a+8,rd16(a+6),b+8,rd16(b+6),v->case_sensitive);
 }
 static int mut_safe_name(const char *name)
 {
     if(!name || !*name || !strcmp(name,".") || !strcmp(name,".."))return 0;
     size_t n=strlen(name);
-    if(n>63u)return 0;
-    for(size_t i=0;i<n;++i) {
-        unsigned char c=(unsigned char)name[i];
-        if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||
-             (c>='0'&&c<='9')||c=='.'||c=='_'||c=='-'))return 0;
-    }
-    return 1;
+    if(n>1020u)return 0;
+    uint8_t encoded[510];uint16_t units=0;
+    return hp_name_encode(name,n,encoded,&units)==IFS_FS_OK&&units;
 }
 static int mut_claim(HfsPlusMutation *t,uint32_t b)
 {
@@ -856,10 +831,11 @@ static int mut_load(HfsPlusCatalogV2 *v,HfsPlusMutation **out)
         if(i && mut_key_cmp(v,t->leaf+t->begin[i-1u],t->leaf+begin)>=0) {
             rc=IFS_FS_CORRUPT;goto fail;
         }
-        for(uint32_t n=0u;n<e.utf16_length;++n)
-            if(rd16(e.utf16+2u*n)<32u || rd16(e.utf16+2u*n)>126u) {
-                rc=IFS_FS_ACCESS;goto fail;
-            }
+        if(e.type){
+            char decoded[1021];uint32_t bytes=0;
+            rc=simple_name(&e,decoded,sizeof(decoded),&bytes);
+            if(rc!=IFS_FS_OK)goto fail;
+        }
         const uint8_t *p=t->leaf+mut_record_value(t->leaf,begin);
         if(e.type==IFS_FS_ENTRY_DIRECTORY) {
             if(e.parent!=1u || e.id!=2u || ++roots!=1u) {
@@ -970,9 +946,9 @@ static int mut_commit(HfsPlusMutation *t)
 }
 static uint32_t mut_key(uint8_t *p,uint32_t parent,const char *name)
 {
-    uint32_t n=(uint32_t)strlen(name);
+    uint16_t n=0;
+    if(hp_name_encode(name,strlen(name),p+8u,&n)!=IFS_FS_OK)return 0;
     mut16(p,6u+2u*n);mut32(p+2u,parent);mut16(p+6u,n);
-    for(uint32_t i=0;i<n;++i)mut16(p+8u+2u*i,(unsigned char)name[i]);
     return 8u+2u*n;
 }
 static int mut_add_record(HfsPlusMutation *t,const uint8_t *p,uint32_t bytes,
@@ -1001,7 +977,7 @@ int hfsplus_catalog_create_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t type
     if(id==UINT32_MAX || rd32(t->header+32u)==UINT32_MAX) {
         rc=IFS_FS_NO_SPACE;goto done;
     }
-    uint8_t file[384]={0},thread[160]={0};
+    uint8_t file[768]={0},thread[528]={0};
     uint32_t file_key=mut_key(file,2u,path+1u);
     uint32_t thread_key=mut_key(thread,id,"");
     uint8_t *p=file+file_key;
@@ -1010,9 +986,9 @@ int hfsplus_catalog_create_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t type
     mut16(p+42u,0100644u);
     p=thread+thread_key;
     mut16(p,4u);mut32(p+4u,2u);
-    uint32_t n=(uint32_t)strlen(path+1u);
+    uint32_t n=rd16(file+6u);
     mut16(p+8u,n);
-    for(uint32_t i=0u;i<n;++i)mut16(p+10u+2u*i,(unsigned char)path[i+1u]);
+    memcpy(p+10u,file+8u,2u*n);
     t->rebuilt[8]=0xffu;t->rebuilt[9]=1u;
     uint32_t at=14u,count=0u;
     int added=0;
