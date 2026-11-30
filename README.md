@@ -1,6 +1,6 @@
 # Filesystem-HFSPlus
 
-> **Provider format boundary.** The repository owns HFS Plus and HFSX (including native catalog comparison and journalling modes). HFSX is not a separate provider; classic HFS is. Existing native probe recognises H+ version 4 and HX version 5 and the hosted formatter accepts both; current writable catalog limitations below still apply.
+> **Provider format boundary.** The repository owns HFS Plus and HFSX (including native catalog comparison and journalling modes). HFSX is not a separate provider; classic HFS is. Existing native probe recognises H+ version 4 and HX version 5 and the hosted formatter accepts both; the writable profile restrictions below still apply.
 
 ## 1. Purpose and format scope
 
@@ -12,7 +12,7 @@ The volume header, allocation file, extents overflow and catalog B-tree define t
 
 ## 3. Common V2 implementation and capabilities
 
-The current hosted descriptor declares probe, mount, stat, directory enumeration, file read, format, extent mapping, and bounded root-file creation and append. Mutation is limited to the native clean non-journalled 4 KiB allocation / 8 KiB two-node catalogue profile; names are ASCII letters, digits, period, underscore or hyphen, and data forks use at most eight inline extents. A full catalogue or fork refuses expansion rather than fabricating success. The freestanding descriptor remains read-only. Durable mutation marks the volume inconsistent before changing records and refuses further operations after a failed commit; repair and recovery are not advertised. The implementation acquires volume identity before destructive formatting. Hosted and freestanding qualification workflows are present. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
+The hosted descriptor exposes probe, mount, stat, directory enumeration, file read, create, write, truncate, remove, rename, volume query/label/format and extent mapping. The current clean-volume mutation engine creates files and directories, changes data-fork sizes, removes entries and renames within the supported catalogue; it repacks the native catalogue and extents B-trees and updates the allocation file. Journalled, inconsistent, locked and unsupported attribute profiles remain refused. The freestanding descriptor is read-only. Ordinary failed commits attempt staged-sector rollback; this is not a native journal or evidence of crash recovery. Repair and relocation execution are not advertised. The hosted formatter creates supported non-journalled HFS Plus and HFSX volumes. Exact native profile and consumer qualification remain separate. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
 
 ## 4. Integrity, mutation, allocation and recovery
 
