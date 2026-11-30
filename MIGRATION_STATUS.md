@@ -1,5 +1,13 @@
 # HFSPLUS / HFSX Common V2 migration status
 
+## Current source and release boundary
+
+The hosted descriptor exposes probe, mount, stat, directory enumeration, file read, create, write, truncate, remove, rename, volume query/label/format and extent mapping. The current clean-volume mutation engine creates files and directories, changes data-fork sizes, removes entries and renames within the supported catalogue; it repacks the native catalogue and extents B-trees and updates the allocation file. Journalled, inconsistent, locked and unsupported attribute profiles remain refused. The freestanding descriptor is read-only. Ordinary failed commits attempt staged-sector rollback; this is not a native journal or evidence of crash recovery. Repair and relocation execution are not advertised. The hosted formatter creates supported non-journalled HFS Plus and HFSX volumes. Exact native profile and consumer qualification remain separate.
+
+Published release: [v1.0.19](https://github.com/Infiltrator-Projects/Filesystem-HFSPlus/releases/tag/v1.0.19). The following recognition and firmware records are earlier qualification checkpoints, not the present operation table or an assertion that the historical BOOT artifact remains the current blocker.
+
+## Historical reader qualification
+
 The canonical `HFSPLUS.so` now contains real hosted Common V2
 `CORE.PROBE`, independent read-only `MOUNT`/`UNMOUNT`,
 `CORE.STAT`, `CORE.LIST`, `CORE.READ` and `VOLUME.QUERY`
