@@ -753,7 +753,8 @@ int hfsplus_catalog_read_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint64_t of
     if(cap>e.fork.length-off)cap=(uint32_t)(e.fork.length-off);
     rc=validate_extent_allocation(v,&e.fork);
     if(!rc)rc=fork_read_raw(v,&e.fork,off,data,cap);
-    if(!rc)*bytes=cap;return rc;
+    if(!rc)*bytes=cap;
+    return rc;
 }
 int hfsplus_catalog_list_id_v2(const HfsPlusCatalogV2 *v,uint32_t id,uint32_t index,IfsFsEntryV2 *out)
 {

@@ -408,7 +408,8 @@ static int pwrite_handle(void *volume,void *token,uint64_t at,const void *data,u
     if(!h)rc=IFS_FS_INVALID;
     else if(!(h->flags&IFS_FS_OPEN_WRITE))rc=IFS_FS_ACCESS;
     else if(n)rc=refresh_locked(slot,hfsplus_catalog_data_id_v2(&slot->catalog,h->id,at,data,n,0));
-    if(!rc)*bytes=n;return release_mount(slot,rc);
+    if(!rc)*bytes=n;
+    return release_mount(slot,rc);
 }
 static int resize_handle(void *volume,void *token,uint64_t bytes)
 {
