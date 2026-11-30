@@ -76,6 +76,8 @@ int hfsplus_catalog_create_v2(HfsPlusCatalogV2 *,const char *,uint32_t);
 int hfsplus_catalog_append_v2(HfsPlusCatalogV2 *,const char *,uint64_t,const void *,uint32_t);
 int hfsplus_catalog_truncate_v2(HfsPlusCatalogV2 *,const char *,uint64_t);
 int hfsplus_catalog_remove_v2(HfsPlusCatalogV2 *,const char *);
+int hfsplus_catalog_remove_open_v2(HfsPlusCatalogV2 *,const char *,const char *,uint32_t *);
+int hfsplus_catalog_reap_v2(HfsPlusCatalogV2 *,uint32_t);
 int hfsplus_catalog_rename_v2(HfsPlusCatalogV2 *,const char *,const char *);
 int hfsplus_catalog_resource_write_v2(HfsPlusCatalogV2 *,const char *,uint64_t,const void *,uint32_t);
 int hfsplus_catalog_resource_truncate_v2(HfsPlusCatalogV2 *,const char *,uint64_t);

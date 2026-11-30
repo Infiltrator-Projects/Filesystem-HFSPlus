@@ -421,7 +421,27 @@ int main(int argc,char **argv)
     CHECK(core->rename(mount,"/target/handle","/target/moved/handle")==IFS_FS_OK);
     CHECK(handles->pread(mount,file,0,actual,sizeof(actual),&transferred)==IFS_FS_OK && transferred==6 && !memcmp(actual,"handle",6));
     CHECK(handles->pread(mount,file,100,actual,sizeof(actual),&transferred)==IFS_FS_OK && !transferred);
-    CHECK(core->remove(mount,"/target/moved/handle")==IFS_FS_BUSY);
+    /* Separate open-unlink test retains the handle used by subsequent tests. */
+    void *orphan_a=NULL,*orphan_b=NULL;
+    CHECK(handles->open(mount,"/target/open-unlink",IFS_FS_OPEN_CREATE|IFS_FS_OPEN_READ|IFS_FS_OPEN_WRITE,&orphan_a)==IFS_FS_OK);
+    CHECK(handles->pwrite(mount,orphan_a,0,"orphan",6,&transferred)==IFS_FS_OK&&transferred==6);
+    CHECK(handles->open(mount,"/target/open-unlink",IFS_FS_OPEN_READ,&orphan_b)==IFS_FS_OK);
+    CHECK(core->remove(mount,"/target/open-unlink")==IFS_FS_OK);
+    CHECK(core->stat(mount,"/target/open-unlink",&entry)==IFS_FS_NOT_FOUND);
+    CHECK(handles->pwrite(mount,orphan_a,0,"retain",6,&transferred)==IFS_FS_OK&&transferred==6);
+    CHECK(handles->close(mount,orphan_a)==IFS_FS_OK);
+    CHECK(handles->pread(mount,orphan_b,0,actual,sizeof(actual),&transferred)==IFS_FS_OK&&transferred==6&&!memcmp(actual,"retain",6));
+    CHECK(handles->close(mount,orphan_b)==IFS_FS_OK);
+    CHECK(handles->open(mount,"/target/replace-open",IFS_FS_OPEN_CREATE|IFS_FS_OPEN_READ|IFS_FS_OPEN_WRITE,&orphan_a)==IFS_FS_OK);
+    CHECK(handles->pwrite(mount,orphan_a,0,"old",3,&transferred)==IFS_FS_OK&&transferred==3);
+    CHECK(core->create(mount,"/target/replacement",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->write(mount,"/target/replacement",0,"new",3)==IFS_FS_OK);
+    CHECK(core->rename(mount,"/target/replacement","/target/replace-open")==IFS_FS_OK);
+    CHECK(core->read(mount,"/target/replace-open",0,actual,3)==IFS_FS_OK&&!memcmp(actual,"new",3));
+    CHECK(handles->pread(mount,orphan_a,0,actual,sizeof(actual),&transferred)==IFS_FS_OK&&transferred==3&&!memcmp(actual,"old",3));
+    CHECK(handles->close(mount,orphan_a)==IFS_FS_OK);
+    CHECK(core->remove(mount,"/target/replace-open")==IFS_FS_OK);
+    CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);
     CHECK(handles->resize(mount,file,3)==IFS_FS_OK);
     CHECK(handles->sync(mount,file,0)==IFS_FS_OK);
     CHECK(core->unmount(mount)==IFS_FS_BUSY);

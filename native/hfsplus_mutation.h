@@ -1287,7 +1287,50 @@ static int hp_erase(HpTxn *x,uint32_t id)
     for(uint32_t i=0;i<x->cat.n;){HpRec *a=&x->cat.r[i];if(hp_id(a)==id||(!rd16(a->raw+6)&&rd32(a->raw+2)==id))hp_delete(&x->cat,i);else ++i;}
     return IFS_FS_OK;
 }
-static int hp_rename(HpTxn *x,const char *from,const char *to)
+/* Apple's private metadata directory retains open-but-unlinked CNIDs
+ * under temp<CNID>. Preserve fork and attribute ownership until last close. */
+static uint16_t hp_temp_key(uint32_t id,uint8_t name[510])
+{
+    static const char prefix[]="temp";uint8_t digits[10];unsigned n=0;
+    do{digits[n++]=(uint8_t)('0'+id%10u);id/=10u;}while(id);
+    for(unsigned i=0;i<4u;++i)hp16(name+2*i,(uint8_t)prefix[i]);
+    for(unsigned i=0;i<n;++i)hp16(name+8+2*i,digits[n-1u-i]);
+    return (uint16_t)(4u+n);
+}
+static int hp_is_temp(HpTxn *x,HpRec *r)
+{
+    HpRec *folder=hp_private_folder(x);
+    if(!folder||!hp_id(r)||rd32(r->raw+2)!=hp_id(folder)||
+       rd16(hp_value(r))!=2||hp_stub(r))return 0;
+    uint8_t key[510];uint16_t n=hp_temp_key(hp_id(r),key);
+    return rd16(r->raw+6)==n&&!memcmp(r->raw+8,key,2u*n);
+}
+static int hp_defer_erase(HpTxn *x,uint32_t id,uint32_t *orphan)
+{
+    HpRec *r=hp_byid(x,id),*b=r;
+    if(!r)return IFS_FS_NOT_FOUND;
+    int rc=hp_resolve(x,&b);if(rc)return rc;
+    uint8_t *d=hp_value(b);
+    if(rd16(d)!=2||(rd16(d+42)&0170000u)!=0100000u)return IFS_FS_BUSY;
+    if((rd16(d+2)&1u)||(d[40]&2u)||(d[41]&2u))return IFS_FS_ACCESS;
+    uint32_t bid=hp_id(b);
+    int stub=hp_stub(r);
+    if(stub&&rd32(d+44)>1u)return hp_erase(x,id);
+    uint32_t hidden;rc=hp_create_private(x,&hidden);if(rc)return rc;
+    b=hp_byid(x,bid);if(!b)return IFS_FS_CORRUPT;
+    uint8_t name[510];uint16_t n=hp_temp_key(bid,name);
+    if(hp_find(x,hidden,name,n))return IFS_FS_CORRUPT;
+    HpRec rec={0};uint32_t key=hp_makekey(rec.raw,hidden,name,n);rec.len=key+248u;
+    memcpy(hp_value(&rec),hp_value(b),248u);
+    d=hp_value(&rec);hp16(d+2,rd16(d+2)|2u);hp32(d+44,0);hp32(d+20,hp_now(x));
+    if(stub)hp_delete_cnid(x,id);
+    hp_delete_cnid(x,bid);
+    rc=hp_insert(x,&x->cat,&rec,1);
+    if(!rc)rc=hp_thread(x,bid,hidden,name,n,0);
+    if(!rc)*orphan=bid;
+    return rc;
+}
+static int hp_rename(HpTxn *x,const char *from,const char *to,uint32_t *orphan)
 {
     uint8_t name[510],oldname[510];uint32_t parent,oldparent;uint16_t n,oldn;HpRec *src,*dst;
     int rc=hp_path(x,from,0,&oldparent,oldname,&oldn,&src);if(rc)return rc;
@@ -1297,7 +1340,7 @@ static int hp_rename(HpTxn *x,const char *from,const char *to)
     rc=hp_path(x,to,1,&parent,name,&n,&dst);if(rc)return rc;
     if(dir){uint32_t p=parent;for(uint32_t i=0;p!=2;++i){if(p==id)return IFS_FS_INVALID;HpRec *a=hp_byid(x,p);if(!a||i>=x->cat.n)return IFS_FS_CORRUPT;p=rd32(a->raw+2);}}
     if(dst&&hp_id(dst)!=id){HpRec *other=dst;rc=hp_resolve(x,&other);if(rc)return rc;if(hp_id(other)==hp_id(backing))return IFS_FS_OK;}
-    if(dst&&hp_id(dst)!=id){if(dir!=(rd16(hp_value(dst))==1))return IFS_FS_INVALID;rc=hp_erase(x,hp_id(dst));if(rc)return rc;}
+    if(dst&&hp_id(dst)!=id){if(dir!=(rd16(hp_value(dst))==1))return IFS_FS_INVALID;rc=orphan?hp_defer_erase(x,hp_id(dst),orphan):hp_erase(x,hp_id(dst));if(rc)return rc;}
     src=hp_byid(x,id);if(!src)return IFS_FS_CORRUPT;
     HpRec rec={0};uint32_t key=hp_makekey(rec.raw,parent,name,n);rec.len=key+(dir?88u:248u);
     memcpy(rec.raw+key,hp_value(src),rec.len-key);if(!dir)hp16(rec.raw+key+2,rd16(rec.raw+key+2)|2u);
@@ -1483,7 +1526,7 @@ static int hp_operation(HfsPlusCatalogV2 *v,const char *path,const char *other,u
         else if(op==1)rc=hp_data(x,path,0,off,data,bytes,0);
         else if(op==2)rc=hp_data(x,path,0,off,NULL,0,1);
         else if(op==3){uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;rc=hp_path(x,path,0,&parent,name,&n,&r);if(!rc)rc=hp_erase(x,hp_id(r));if(!rc)rc=hp_counts(x);}
-        else if(op==4)rc=hp_rename(x,path,other);
+        else if(op==4)rc=hp_rename(x,path,other,NULL);
         else if(op==5)rc=hp_data(x,path,1,off,data,bytes,0);
         else if(op==6)rc=hp_data(x,path,1,off,NULL,0,1);
         else if(op==7)rc=hp_metadata(x,path,data);
@@ -1500,6 +1543,48 @@ int hfsplus_catalog_mutable_v2(HfsPlusCatalogV2 *v)
     if(!v||!v->host)return IFS_FS_INVALID;
     HpTxn *x=v->host->allocate(v->host->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
     memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);hp_dispose(x);v->host->release(v->host->context,x);return rc;
+}
+/* Called only with a held writable session and a known open destination.
+ * Return the orphan CNID only after durable commit. */
+int hfsplus_catalog_remove_open_v2(HfsPlusCatalogV2 *v,const char *path,const char *replacement,uint32_t *orphan)
+{
+    if(!v||!v->host||!path||!orphan)return IFS_FS_INVALID;
+    *orphan=0;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
+    memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);uint32_t pending=0;
+    if(!rc){
+        if(replacement)rc=hp_rename(x,path,replacement,&pending);
+        else{
+            uint8_t name[510];uint32_t parent;uint16_t n;HpRec *r;
+            rc=hp_path(x,path,0,&parent,name,&n,&r);
+            if(!rc)rc=hp_defer_erase(x,hp_id(r),&pending);
+            if(!rc)rc=hp_counts(x);
+        }
+        if(!rc)rc=hp_validate_links(x);
+        if(!rc)rc=hp_commit(x);
+    }
+    if(!rc)*orphan=pending;
+    hp_dispose(x);h->release(h->context,x);return rc;
+}
+/* A zero id means recovery after a new exclusive writable mount.
+ * Only exact native temporary names whose decimal suffix is their own
+ * CNID are reclaimed. Read-only mounts never call this routine. */
+int hfsplus_catalog_reap_v2(HfsPlusCatalogV2 *v,uint32_t id)
+{
+    if(!v||!v->host)return IFS_FS_INVALID;
+    const IfsFsHostRuntimeV2 *h=v->host;
+    HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
+    memset(x,0,sizeof(*x));int rc=hp_load(x,v,0);unsigned changed=0;
+    for(uint32_t i=0;!rc&&i<x->cat.n;){
+        HpRec *r=&x->cat.r[i];uint32_t rid=hp_id(r);
+        if((!id||id==rid)&&hp_is_temp(x,r)){
+            if(rd32(hp_value(r)+44)){rc=IFS_FS_CORRUPT;break;}
+            rc=hp_erase(x,rid);if(!rc){changed=1;i=0;}
+        }else ++i;
+    }
+    if(!rc&&changed){rc=hp_counts(x);if(!rc)rc=hp_commit(x);}
+    hp_dispose(x);h->release(h->context,x);return rc;
 }
 int hfsplus_catalog_create_v2(HfsPlusCatalogV2 *v,const char *p,uint32_t type){return hp_operation(v,p,NULL,0,0,NULL,type);}
 int hfsplus_catalog_append_v2(HfsPlusCatalogV2 *v,const char *p,uint64_t at,const void *data,uint32_t n)

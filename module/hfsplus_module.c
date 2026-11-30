@@ -95,7 +95,7 @@ static int probe(const IfsFsHostRuntimeV2 *host, uint32_t *variant)
 #define HFSPLUS_MAX_HANDLES 128u
 typedef struct {
     uintptr_t token;
-    uint32_t id,type,flags,index;
+    uint32_t id,type,flags,index,orphan;
     uint64_t epoch;
 } HpHandle;
 #endif
@@ -285,6 +285,7 @@ static int mount_volume(const IfsFsHostRuntimeV2 *host,void **volume,
     #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     if(writable) {
         rc=hfsplus_catalog_mutable_v2(&slot->catalog);
+        if(!rc)rc=hfsplus_catalog_reap_v2(&slot->catalog,0);
         if(rc!=IFS_FS_OK) {
             hfsplus_catalog_close_v2(&slot->catalog);
             slot->host=(IfsFsHostRuntimeV2){0};
@@ -486,28 +487,39 @@ static int append_file(void *volume,const char *path,uint64_t pos,const void *da
 {HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_append_v2(&slot->catalog,path,pos,data,length));}
 static int truncate_file(void *volume,const char *path,uint64_t length)
 {HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);return rc?rc:refresh_mutation(slot,hfsplus_catalog_truncate_v2(&slot->catalog,path,length));}
+static void mark_orphan(HfsPlusSession *slot,uint32_t id)
+{
+    if(id)for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i)
+        if(slot->handles[i].token&&slot->handles[i].id==id)slot->handles[i].orphan=1;
+}
 static int remove_file(void *volume,const char *path)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
     if(hfsplus_catalog_reserved_path_v2(&slot->catalog,path))return release_mount(slot,IFS_FS_ACCESS);
     uint32_t id,type;
     rc=hfsplus_catalog_identity_v2(&slot->catalog,path,&id,&type);
-    if(!rc&&object_open(slot,id))rc=IFS_FS_BUSY;
-    if(!rc)rc=hfsplus_catalog_remove_v2(&slot->catalog,path);
+    if(!rc&&object_open(slot,id)){
+        uint32_t orphan=0;
+        rc=type==IFS_FS_ENTRY_FILE?hfsplus_catalog_remove_open_v2(&slot->catalog,path,NULL,&orphan):IFS_FS_BUSY;
+        if(!rc)mark_orphan(slot,orphan);
+    }else if(!rc)rc=hfsplus_catalog_remove_v2(&slot->catalog,path);
     return namespace_mutation(slot,rc);
 }
 static int rename_file(void *volume,const char *from,const char *to)
 {
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
     if(hfsplus_catalog_reserved_path_v2(&slot->catalog,from)||hfsplus_catalog_reserved_path_v2(&slot->catalog,to))return release_mount(slot,IFS_FS_ACCESS);
-    uint32_t src,dst,type;
+    uint32_t src,dst,type,orphan=0;int defer=0;
     rc=hfsplus_catalog_identity_v2(&slot->catalog,from,&src,&type);
     if(!rc){
         rc=hfsplus_catalog_identity_v2(&slot->catalog,to,&dst,&type);
-        if(!rc&&src!=dst&&object_open(slot,dst))rc=IFS_FS_BUSY;
+        if(!rc&&src!=dst&&object_open(slot,dst)){
+            if(type==IFS_FS_ENTRY_FILE)defer=1;else rc=IFS_FS_BUSY;
+        }
         if(rc==IFS_FS_NOT_FOUND)rc=IFS_FS_OK;
     }
-    if(!rc)rc=hfsplus_catalog_rename_v2(&slot->catalog,from,to);
+    if(!rc)rc=defer?hfsplus_catalog_remove_open_v2(&slot->catalog,from,to,&orphan):hfsplus_catalog_rename_v2(&slot->catalog,from,to);
+    if(!rc)mark_orphan(slot,orphan);
     return namespace_mutation(slot,rc);
 }
 #endif
@@ -563,6 +575,15 @@ static int close_handle_kind(void *volume,void *token,uint32_t type)
     HfsPlusSession *slot;int rc=acquire_mount(volume,&slot);if(rc)return rc;
     HpHandle *h=get_handle(slot,token,type);
     if(!h)return release_mount(slot,IFS_FS_INVALID);
+    if(h->orphan){
+        unsigned others=0;
+        for(unsigned i=0;i<HFSPLUS_MAX_HANDLES;++i)
+            if(&slot->handles[i]!=h&&slot->handles[i].token&&slot->handles[i].id==h->id)++others;
+        if(!others){
+            rc=refresh_locked(slot,hfsplus_catalog_reap_v2(&slot->catalog,h->id));
+            if(rc){if(slot->catalog.mutation_fault)*h=(HpHandle){0};return release_mount(slot,rc);}
+        }
+    }
     *h=(HpHandle){0};return release_mount(slot,IFS_FS_OK);
 }
 static int close_handle(void *v,void *h){return close_handle_kind(v,h,IFS_FS_ENTRY_FILE);}
