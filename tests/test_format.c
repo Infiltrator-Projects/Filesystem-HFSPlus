@@ -687,7 +687,7 @@ int main(int argc,char **argv)
     j.fail_home=0;
     CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK);
     CHECK(!j.journal_published);
-    uint64_t repaired=0;
+    repaired=0;
     CHECK(map->recover&&map->recover(mount,0,&repaired)==IFS_FS_OK&&repaired==1);
     CHECK(map->recover(mount,0,&repaired)==IFS_FS_OK&&!repaired);
     CHECK(map->recover(mount,1,&repaired)==IFS_FS_INVALID&&!repaired);
