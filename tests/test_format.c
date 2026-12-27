@@ -365,6 +365,16 @@ int main(int argc,char **argv)
     CHECK(map->map(mount,"/nested/child/f000",0,many,32,&many_count)==IFS_FS_OK && many_count>8u);
     CHECK(map->plan&&map->execute&&map->verify&&map->release_plan);
     void *plan=NULL;uint64_t moved=0;
+    CHECK(core->unmount(mount)==IFS_FS_OK);
+    const unsigned preflight_writes=m.writes;
+    CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK);
+    for(uint32_t policy=0;policy<=10;policy+=10){
+        CHECK(map->plan(mount,"/nested/child/f000",policy,&plan)==IFS_FS_OK && plan);
+        CHECK(map->execute(mount,plan,&moved)==IFS_FS_ACCESS && !moved);
+        map->release_plan(mount,plan);plan=NULL;
+    }
+    CHECK(core->unmount(mount)==IFS_FS_OK && m.writes==preflight_writes);
+    CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK);
     CHECK(map->plan(mount,"/nested/child/f000",10,&plan)==IFS_FS_OK && plan);
     CHECK(map->verify(mount,plan)==IFS_FS_INVALID);
     CHECK(map->execute(mount,plan,&moved)==IFS_FS_OK && moved>=12u*4096u);

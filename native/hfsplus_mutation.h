@@ -534,14 +534,18 @@ static int hp_validate_journal_files(HpTxn *x)
     }
     return seen==6u?IFS_FS_OK:IFS_FS_CORRUPT;
 }
-static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
+/* Preflight applies writable volume and journal checks to a read-only
+ * snapshot. Only execution can require and use a durable write lease. */
+enum { HP_MUTATE=0, HP_CHECK=1, HP_PREFLIGHT=2 };
+static int hp_load(HpTxn *x,HfsPlusCatalogV2 *v,int mode)
 {
+    const int checking=mode==HP_CHECK;
     x->v=v;x->h=v->host;x->unit=v->block_bytes;x->blocks=v->blocks;x->mapbytes=v->bitmap_bytes;
     x->sector=x->h->logical_sector_bytes;x->alt=(uint64_t)x->blocks*x->unit-1024;
     if(v->mutation_fault)return IFS_FS_IO_ERROR;
     if(v->journal_replayed&&!checking)return IFS_FS_UNSUPPORTED;
     x->overlay_reads=checking&&v->journal_replayed;
-    if(!checking&&((x->h->capabilities&IFS_FS_HOST_READ_ONLY)||!(x->h->capabilities&IFS_FS_HOST_EXCLUSIVE)||
+    if(mode==HP_MUTATE&&((x->h->capabilities&IFS_FS_HOST_READ_ONLY)||!(x->h->capabilities&IFS_FS_HOST_EXCLUSIVE)||
        !(x->h->capabilities&IFS_FS_HOST_DURABLE)||!x->h->write_at||!x->h->flush))return IFS_FS_ACCESS;
     int rc=hp_read(x,1024,x->old,512);if(rc)return rc;
     memcpy(x->vh,x->old,512);rc=hp_read(x,x->alt,x->oldalt,512);if(rc)return rc;
@@ -2009,9 +2013,9 @@ static int hp_find_run(HpTxn *x,uint32_t cursor,uint32_t wanted,uint32_t *target
     }
     return IFS_FS_NO_SPACE;
 }
-static int hp_relocation_load(HpTxn *x,HfsPlusCatalogV2 *v,int checking)
+static int hp_relocation_load(HpTxn *x,HfsPlusCatalogV2 *v,int mode)
 {
-    int rc=hp_load(x,v,checking);
+    int rc=hp_load(x,v,mode);
     if(!rc&&rd32(x->vh+444))rc=IFS_FS_UNSUPPORTED;
     if(!rc)rc=hp_check_namespace(x);
     return rc;
@@ -2030,7 +2034,7 @@ int hfsplus_catalog_plan_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t policy
     if(!v||!v->host||!path||(policy!=0u&&policy!=10u))return IFS_FS_INVALID;
     const IfsFsHostRuntimeV2 *h=v->host;
     HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
-    memset(x,0,sizeof(*x));int rc=hp_relocation_load(x,v,0);
+    memset(x,0,sizeof(*x));int rc=hp_relocation_load(x,v,HP_PREFLIGHT);
     HpMovePlan *p=NULL;
     if(!rc){p=hp_alloc(x,sizeof(*p));if(!p)rc=IFS_FS_NO_MEMORY;else memset(p,0,sizeof(*p));}
     uint32_t selected=0;
@@ -2091,7 +2095,7 @@ int hfsplus_catalog_execute_v2(HfsPlusCatalogV2 *v,void *plan,uint64_t *moved)
     if(!v||!v->host||!p||p->executed)return IFS_FS_INVALID;
     const IfsFsHostRuntimeV2 *h=v->host;
     HpTxn *x=h->allocate(h->context,sizeof(*x));if(!x)return IFS_FS_NO_MEMORY;
-    memset(x,0,sizeof(*x));int rc=hp_relocation_load(x,v,0);
+    memset(x,0,sizeof(*x));int rc=hp_relocation_load(x,v,HP_MUTATE);
     if(!rc&&(p->unit!=x->unit||memcmp(p->identity,x->vh+104,8)||p->write_count!=rd32(x->vh+68)))rc=IFS_FS_BUSY;
     if(!rc){
         x->reserve_map=hp_alloc(x,x->mapbytes);
