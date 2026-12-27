@@ -153,7 +153,7 @@ int main(void) {
     CHECK(ops && ops->header.capabilities==(IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SCRUB|IFS_FS_VOLUME_REPAIR|IFS_FS_VOLUME_TRIM|IFS_FS_VOLUME_RESIZE) &&
           ops->query && ops->format && ops->repair);
     const IfsFsDefragOpsV2 *map=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
-    CHECK(map && map->header.capabilities==(IFS_FS_DEFRAG_MAP|IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|IFS_FS_DEFRAG_VERIFY) && map->map);
+    CHECK(map && map->header.capabilities==IFS_FS_DEFRAG_ALL && map->map && map->recover);
     IfsFsHostRuntimeV2 host={0};
     host.abi_version=IFS_FS_HOST_ABI_V2;
     host.structure_bytes=sizeof(host);

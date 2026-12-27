@@ -107,7 +107,7 @@ int main(int argc,char **argv)
     IfsFsFormatProfileV2 profile={.structure_bytes=sizeof(profile)};
     CHECK(fp&&fp->get_default&&fp->get_default(&profile)==IFS_FS_OK);
     CHECK(ifs_fs_format_profile_v2_valid(&profile)&&profile.exact_block_bytes==4096u&&
-          profile.format_variant==4u&&profile.probe_variant==4u&&
+          profile.format_variant==IFS_HFSPLUS_JOURNALLED_V4&&profile.probe_variant==4u&&
           profile.minimum_bytes==32ull*1024u*1024u&&
           profile.maximum_bytes==16ull*1024u*1024u*1024u);
     CHECK(vol->format(&h,variant,"Caf\xc3\xa9-\xf0\x9f\x8c\x8f",0u)==IFS_FS_OK);
@@ -687,6 +687,10 @@ int main(int argc,char **argv)
     j.fail_home=0;
     CHECK(core->mount(&jhost,&mount,&info)==IFS_FS_OK);
     CHECK(!j.journal_published);
+    uint64_t repaired=0;
+    CHECK(map->recover&&map->recover(mount,0,&repaired)==IFS_FS_OK&&repaired==1);
+    CHECK(map->recover(mount,0,&repaired)==IFS_FS_OK&&!repaired);
+    CHECK(map->recover(mount,1,&repaired)==IFS_FS_INVALID&&!repaired);
     CHECK(core->stat(mount,"/crash",&entry)==IFS_FS_OK);
     CHECK(core->read(mount,"/committed",0,actual,7)==IFS_FS_OK&&!memcmp(actual,"durable",7));
     CHECK(vol->check(mount,0,&errors)==IFS_FS_OK&&!errors);

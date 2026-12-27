@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * HFS+ and HFSX: strict Common V2 probe/read-only mount/volume query.
- * Uses validated on-media HFS+ volume-header geometry. The existing
- * native writer and recovery engines remain source-owned but are not yet
- * advertised through Common V2.
+ * HFS+ and HFSX Common V2 driver with native journal replay.
  */
 #include <infiltratr/filesystem_module_v2.h>
 #include "hfsplus_catalog_v2.h"
@@ -109,6 +106,7 @@ typedef struct {
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     HpHandle handles[HFSPLUS_MAX_HANDLES];
     uint64_t namespace_epoch;
+    unsigned replayed;
     uintptr_t plan_token;
     void *relocation_plan;
 #endif
@@ -272,8 +270,10 @@ static int mount_volume(const IfsFsHostRuntimeV2 *host,void **volume,
     slot->info=measured;
     rc=hfsplus_catalog_open_v2(&slot->host,&slot->catalog);
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+    slot->replayed=0;
     if(writable&&rc==IFS_FS_UNSUPPORTED){
         rc=hfsplus_catalog_replay_v2(&slot->host);
+        if(!rc)slot->replayed=1;
         if(!rc)rc=hfsplus_catalog_open_v2(&slot->host,&slot->catalog);
     }
 #endif
@@ -438,6 +438,27 @@ static int verify_relocation(void *volume,void *plan)
         return release_mount(slot,IFS_FS_INVALID);
     return release_mount(slot,hfsplus_catalog_verify_v2(&slot->catalog,slot->relocation_plan));
 }
+/* Writable mount completes validated journal replay before publishing
+ * a session. Report it once, only after checking the resulting volume.
+ * A failed live transaction must be closed and reopened for replay. */
+static int recover_relocation(void *volume,uint32_t flags,uint64_t *repaired)
+{
+    if(!repaired)return IFS_FS_INVALID;
+    *repaired=0;
+    if(flags)return IFS_FS_INVALID;
+    HfsPlusSession *slot;
+    int rc=acquire_mount(volume,&slot);
+    if(rc)return rc;
+    if(slot->host.capabilities&IFS_FS_HOST_READ_ONLY)return release_mount(slot,IFS_FS_ACCESS);
+    if(slot->relocation_plan)return release_mount(slot,IFS_FS_BUSY);
+    if(slot->catalog.mutation_fault)return release_mount(slot,IFS_FS_IO_ERROR);
+    if(!slot->catalog.journalled)return release_mount(slot,IFS_FS_UNSUPPORTED);
+    uint64_t errors=0;
+    rc=hfsplus_catalog_check_v2(&slot->catalog,0,&errors,0);
+    if(!rc&&errors)rc=IFS_FS_CORRUPT;
+    if(!rc){*repaired=slot->replayed;slot->replayed=0;}
+    return release_mount(slot,rc);
+}
 static void release_relocation(void *volume,void *plan)
 {
     HfsPlusSession *slot;if(acquire_mount(volume,&slot))return;
@@ -452,12 +473,12 @@ static const IfsFsDefragOpsV2 defrag_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsDefragOpsV2),
              IFS_FS_GROUP_DEFRAG,0u,IFS_FS_DEFRAG_MAP
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|IFS_FS_DEFRAG_VERIFY
+             |IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|IFS_FS_DEFRAG_VERIFY|IFS_FS_DEFRAG_RECOVER
 #endif
     },
     .map=map_file
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.plan=plan_relocation,.execute=execute_relocation,.verify=verify_relocation,.release_plan=release_relocation
+    ,.plan=plan_relocation,.execute=execute_relocation,.verify=verify_relocation,.recover=recover_relocation,.release_plan=release_relocation
 #endif
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
@@ -958,6 +979,8 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if((h->capabilities&IFS_FS_HOST_READ_ONLY) ||
        !(h->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
+    const int journal_profile=variant==IFS_HFSPLUS_JOURNALLED_V4;
+    if(journal_profile)variant=4u;
     if((variant!=4u && variant!=5u) || flags ||
        h->volume_bytes<(uint64_t)FORMAT_MIN_BLOCKS*FORMAT_BLOCK ||
        h->volume_bytes>(uint64_t)FORMAT_MAX_BLOCKS*FORMAT_BLOCK)return IFS_FS_UNSUPPORTED;
@@ -967,7 +990,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(name_rc)return name_rc;
     uint32_t journal_blocks=0,unit=FORMAT_BLOCK;
     int sensitive=variant==5u;
-    uint64_t journal_bytes=0;
+    uint64_t journal_bytes=journal_profile?8ull*1024u*1024u:0;
     const void *options=NULL;uint32_t option_bytes=0;
     int option_rc=ifs_fs_host_options_v2(h,"hfsplus",&options,&option_bytes);
     if(option_rc==IFS_FS_OK){
@@ -980,7 +1003,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
         if(opt.flags&IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD){if(variant!=5u)return IFS_FS_INVALID;sensitive=0;}
         if(opt.flags&IFS_HFSPLUS_FORMAT_JOURNALLED)
             journal_bytes=opt.journal_bytes?opt.journal_bytes:8ull*1024u*1024u;
-        else if(opt.journal_bytes)return IFS_FS_INVALID;
+        else if(opt.journal_bytes||journal_profile)return IFS_FS_INVALID;
     }else if(option_rc!=IFS_FS_NOT_FOUND)return option_rc;
     if(unit<512u||unit>65536u||(unit&(unit-1u))||unit<h->logical_sector_bytes||
        h->volume_bytes%unit)return IFS_FS_UNSUPPORTED;
@@ -1159,7 +1182,7 @@ static int format_profile(IfsFsFormatProfileV2 *out)
     *out=(IfsFsFormatProfileV2){
         .structure_bytes=sizeof(*out),
         .flags=IFS_FS_FORMAT_ACCEPTS_LABEL|IFS_FS_FORMAT_REQUIRE_CHECK,
-        .format_variant=4u,.probe_variant=4u,
+        .format_variant=IFS_HFSPLUS_JOURNALLED_V4,.probe_variant=4u,
         .exact_block_bytes=FORMAT_BLOCK,.layout=IFS_FS_LAYOUT_MULTI_EXTENT,
         .minimum_bytes=(uint64_t)FORMAT_MIN_BLOCKS*FORMAT_BLOCK,
         .recommended_bytes=128ull*1024u*1024u,

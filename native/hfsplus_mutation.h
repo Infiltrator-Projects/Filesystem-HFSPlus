@@ -1950,7 +1950,7 @@ typedef struct {
     HpMove *moves;
     uint32_t count,capacity,write_count,unit;
     uint8_t identity[8];
-    unsigned executed;
+    unsigned executed,disjoint;
 } HpMovePlan;
 static uint64_t hp_hash_bytes(uint64_t h,const uint8_t *p,uint32_t n)
 {
@@ -2048,6 +2048,10 @@ int hfsplus_catalog_plan_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t policy
         if(!rc)selected=hp_id(r);
     }
     if(!rc){
+        /* A journal need only hold the allocation and catalogue changes
+         * when replacement data goes exclusively to previously free space.
+         * Never repurpose a live source block before the journal commits. */
+        p->disjoint=v->journalled;
         p->write_count=rd32(x->vh+68);p->unit=x->unit;
         memcpy(p->identity,x->vh+104,8);
         for(uint32_t i=0;i<x->cat.n&&!rc;++i){
@@ -2065,7 +2069,7 @@ int hfsplus_catalog_plan_v2(HfsPlusCatalogV2 *v,const char *path,uint32_t policy
                     if(!rc){
                         uint32_t j=p->count++;
                         while(j&&p->moves[j-1u].first>m.first){p->moves[j]=p->moves[j-1u];--j;}
-                        p->moves[j]=m;hp_unclaim_fork(x,&f);
+                        p->moves[j]=m;if(!p->disjoint)hp_unclaim_fork(x,&f);
                     }
                 }
                 hp_fork_free(x,&f);
@@ -2104,7 +2108,7 @@ int hfsplus_catalog_execute_v2(HfsPlusCatalogV2 *v,void *plan,uint64_t *moved)
     for(uint32_t i=0;!rc&&i<p->count;++i){
         HpMove *m=&p->moves[i];HpFork f={0};uint8_t *raw=NULL;
         rc=hp_move_fork(x,m,&f,&raw);if(!rc)rc=hp_move_same(x,m,&f,0);
-        if(!rc)hp_unclaim_fork(x,&f);
+        if(!rc&&!p->disjoint)hp_unclaim_fork(x,&f);
         hp_fork_free(x,&f);
     }
     for(uint32_t i=0;!rc&&i<p->count;++i){
@@ -2119,7 +2123,7 @@ int hfsplus_catalog_execute_v2(HfsPlusCatalogV2 *v,void *plan,uint64_t *moved)
     }
     uint64_t copied=0;
     uint8_t *data=NULL;
-    if(!rc&&p->count){data=hp_alloc(x,65536u);if(!data)rc=IFS_FS_NO_MEMORY;}
+    if(!rc&&p->count){data=hp_alloc(x,p->disjoint?131072u:65536u);if(!data)rc=IFS_FS_NO_MEMORY;}
     for(uint32_t i=0;!rc&&i<p->count;++i){
         HpMove *m=&p->moves[i];
         if(m->extents==1u&&m->first==m->target)continue;
@@ -2129,10 +2133,18 @@ int hfsplus_catalog_execute_v2(HfsPlusCatalogV2 *v,void *plan,uint64_t *moved)
             if(hp_cancel(x)){rc=IFS_FS_BUSY;break;}
             uint32_t n=size-pos>65536u?65536u:(uint32_t)(size-pos);
             rc=hp_fread(x,&f,pos,data,n);
-            if(!rc)rc=hp_stage(x,(uint64_t)m->target*x->unit+pos,data,n);
+            uint64_t dst=(uint64_t)m->target*x->unit+pos;
+            if(!rc&&p->disjoint){
+                rc=hp_write(x,dst,data,n);
+                if(!rc)rc=hp_read(x,dst,data+65536u,n);
+                if(!rc&&memcmp(data,data+65536u,n))rc=IFS_FS_IO_ERROR;
+            }else if(!rc)rc=hp_stage(x,dst,data,n);
             pos+=n;
         }
         if(!rc){
+            /* The in-memory bitmap is published only after journal
+             * invalidation has flushed all replacement writes. */
+            if(p->disjoint)hp_unclaim_fork(x,&f);
             f.e[0]=(HfsPlusExtentV2){m->target,m->blocks};f.n=1;
             rc=hp_putfork(x,m->id,(uint8_t)m->kind,raw,&f);
             if(!rc)copied+=size;

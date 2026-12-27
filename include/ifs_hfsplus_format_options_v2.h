@@ -5,6 +5,10 @@
 /* Provider-specific payload for Common V2 host.options_format_id="hfsplus".
  * This is host-side configuration, never an on-disk structure. Zero journal
  * size selects the provider default. No options means non-journalled format. */
+/* Explicit journalled HFS+ format selector for the Common V2 default
+ * profile. The native version on disk remains HFS+ 4. Existing direct
+ * selectors 4 and 5 retain their caller-controlled journal options. */
+#define IFS_HFSPLUS_JOURNALLED_V4 UINT32_C(0x10004)
 #define IFS_HFSPLUS_FORMAT_JOURNALLED UINT32_C(1)
 #define IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD UINT32_C(2)
 typedef struct {
