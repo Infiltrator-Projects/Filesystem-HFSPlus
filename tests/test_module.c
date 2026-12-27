@@ -135,7 +135,7 @@ static int forbidden_flush(void *ctx)
 int main(void) {
     const IfsFsModuleApiV2 *api=infiltrator_filesystem_api_v2();
     CHECK(ifs_fs_api_v2_valid(api,"hfsplus"));
-    CHECK(api->runtime_profiles==IFS_FS_PROFILE_HOSTED);
+    CHECK(api->runtime_profiles==(IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE));
     CHECK(api->group_mask==(IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|
                             IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA)|
                             IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|

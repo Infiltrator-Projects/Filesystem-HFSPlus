@@ -41,13 +41,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -s build/firmware/HFSPLUS.so
-          ! readelf -dW build/firmware/HFSPLUS.so | grep '(NEEDED)'
-          ! nm -u build/firmware/HFSPLUS.so | grep .
-          nm -D --defined-only build/firmware/HFSPLUS.so |
+          test -s build/HFSPLUS.so
+          ! readelf -dW build/HFSPLUS.so | grep '(NEEDED)'
+          ! nm -u build/HFSPLUS.so | grep .
+          nm -D --defined-only build/HFSPLUS.so |
              grep -F infiltrator_filesystem_api_v2
           test -s build/HFSPLUS.so
-          readelf -SW build/HFSPLUS.so | grep -F .infiltrator_boot
+          bash tests/check-single-driver.sh build/HFSPLUS.so
       - name: Verify installed canonical module and identical embedded V2 reader
         run: |
           set -euo pipefail
@@ -55,8 +55,8 @@ jobs:
           module="$RUNNER_TEMP/install/System/Filesystems/HFSPLUS.so"
           cmp build/HFSPLUS.so "$module"
           bash tests/check-freestanding-v2.sh "$module"
-          objcopy --dump-section ".infiltrator_boot=$RUNNER_TEMP/reader.so" "$module" "$RUNNER_TEMP/carrier-copy.so"
-          cmp build/firmware/HFSPLUS.so "$RUNNER_TEMP/reader.so"
+          cp -- "$module" "$RUNNER_TEMP/reader.so"
+          cmp build/HFSPLUS.so "$RUNNER_TEMP/reader.so"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

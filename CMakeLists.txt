@@ -31,34 +31,20 @@ target_link_options(hfsplus-driver PRIVATE
 target_include_directories(hfsplus-driver PRIVATE
   "${infiltratr_common_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/native")
-target_link_libraries(hfsplus-driver PRIVATE InfiltratrCommon::Common)
-
-# This ELF uses the identical source-owned reader as the hosted module.
-set(HFSPLUS_FIRMWARE_DIR "${CMAKE_CURRENT_BINARY_DIR}/firmware")
-set(HFSPLUS_FIRMWARE_ELF "${HFSPLUS_FIRMWARE_DIR}/HFSPLUS.so")
-add_custom_command(OUTPUT "${HFSPLUS_FIRMWARE_ELF}"
-  COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/module/firmware"
-    -B "${HFSPLUS_FIRMWARE_DIR}" -DCMAKE_BUILD_TYPE=Release
-    "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
-    "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
-  COMMAND "${CMAKE_COMMAND}" --build "${HFSPLUS_FIRMWARE_DIR}" --parallel 2
-  DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c
-    module/hfsplus_module.c include/ifs_hfsplus_format_options_v2.h native/hfsplus_catalog_v2.c
-    native/hfsplus_catalog_v2.h native/hfsplus_names.h native/hfsplus_mutation.h native/hfsplus_decmpfs.h
-    "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
-  VERBATIM)
-add_custom_target(hfsplus-firmware-elf DEPENDS "${HFSPLUS_FIRMWARE_ELF}")
-if(NOT CMAKE_OBJCOPY)
-  find_program(CMAKE_OBJCOPY NAMES objcopy llvm-objcopy REQUIRED)
-endif()
-add_dependencies(hfsplus-driver hfsplus-firmware-elf)
-set_property(TARGET hfsplus-driver APPEND PROPERTY LINK_DEPENDS "${HFSPLUS_FIRMWARE_ELF}")
+# One standalone Common V2 ELF. Boot supplies a read-only host at run time.
+target_sources(hfsplus-driver PRIVATE module/standalone.c)
+set_source_files_properties(module/standalone.c PROPERTIES COMPILE_OPTIONS "-fno-lto")
+set_target_properties(hfsplus-driver PROPERTIES NO_SONAME TRUE)
+target_include_directories(hfsplus-driver PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
+target_compile_options(hfsplus-driver PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
+  -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+target_link_options(hfsplus-driver PRIVATE
+  -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+  -nostdlib -Wl,-Bsymbolic,-z,defs,-z,noexecstack,-z,relro,-z,now,-z,nopack-relative-relocs,-z,max-page-size=4096 -Wl,--gc-sections)
 add_custom_command(TARGET hfsplus-driver POST_BUILD
-  COMMAND "${CMAKE_OBJCOPY}" --add-section
-    ".infiltrator_boot=${HFSPLUS_FIRMWARE_ELF}"
-    --set-section-flags .infiltrator_boot=readonly
-    "$<TARGET_FILE:hfsplus-driver>"
+  COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check-single-driver.sh" "$<TARGET_FILE:hfsplus-driver>"
   VERBATIM)
+
 
 if(BUILD_TESTING)
   add_executable(hfsplus-real-media-test tests/test_real_media.c)
