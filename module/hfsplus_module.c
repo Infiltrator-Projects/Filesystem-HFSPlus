@@ -2,6 +2,7 @@
  * HFS+ and HFSX Common V2 driver with native journal replay.
  */
 #include <infiltratr/filesystem_module_v2.h>
+#include <infiltratr/filesystem_format_choices_v2.h>
 #include "hfsplus_catalog_v2.h"
 #include "../include/ifs_hfsplus_format_options_v2.h"
 #include <stdint.h>
@@ -979,8 +980,18 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if((h->capabilities&IFS_FS_HOST_READ_ONLY) ||
        !(h->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
-    const int journal_profile=variant==IFS_HFSPLUS_JOURNALLED_V4;
-    if(journal_profile)variant=4u;
+    uint32_t preset=0;
+    switch(variant){
+    case IFS_HFSPLUS_JOURNALLED_V4:
+        variant=4u;preset=IFS_HFSPLUS_FORMAT_JOURNALLED;break;
+    case IFS_HFSPLUS_JOURNALLED_V5:
+        variant=5u;preset=IFS_HFSPLUS_FORMAT_JOURNALLED;break;
+    case IFS_HFSPLUS_CASEFOLD_V5:
+        variant=5u;preset=IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD;break;
+    case IFS_HFSPLUS_JOURNALLED_CASEFOLD_V5:
+        variant=5u;preset=IFS_HFSPLUS_FORMAT_JOURNALLED|IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD;break;
+    }
+    const int journal_profile=(preset&IFS_HFSPLUS_FORMAT_JOURNALLED)!=0;
     if((variant!=4u && variant!=5u) || flags ||
        h->volume_bytes<(uint64_t)FORMAT_MIN_BLOCKS*FORMAT_BLOCK ||
        h->volume_bytes>(uint64_t)FORMAT_MAX_BLOCKS*FORMAT_BLOCK)return IFS_FS_UNSUPPORTED;
@@ -989,7 +1000,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     int name_rc=hfsplus_catalog_encode_label_v2(label,encoded,&units);
     if(name_rc)return name_rc;
     uint32_t journal_blocks=0,unit=FORMAT_BLOCK;
-    int sensitive=variant==5u;
+    int sensitive=variant==5u && !(preset&IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD);
     uint64_t journal_bytes=journal_profile?8ull*1024u*1024u:0;
     const void *options=NULL;uint32_t option_bytes=0;
     int option_rc=ifs_fs_host_options_v2(h,"hfsplus",&options,&option_bytes);
@@ -999,6 +1010,8 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
         memcpy(&opt,options,option_bytes);
         if(opt.structure_bytes!=option_bytes||opt.reserved||
            (opt.flags&~(IFS_HFSPLUS_FORMAT_JOURNALLED|IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD)))return IFS_FS_INVALID;
+        /* A caller cannot silently change the semantics of a named preset. */
+        if(preset && opt.flags!=preset)return IFS_FS_INVALID;
         if(opt.allocation_block_bytes)unit=opt.allocation_block_bytes;
         if(opt.flags&IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD){if(variant!=5u)return IFS_FS_INVALID;sensitive=0;}
         if(opt.flags&IFS_HFSPLUS_FORMAT_JOURNALLED)
@@ -1190,10 +1203,39 @@ static int format_profile(IfsFsFormatProfileV2 *out)
     };
     return IFS_FS_OK;
 }
-static const IfsFsFormatProfileOpsV2 format_profile_ops={
-    .header={IFS_FS_GROUP_ABI_V2,sizeof(format_profile_ops),IFS_FS_GROUP_FORMAT_PROFILE,0u,
-             IFS_FS_FORMAT_PROFILE_DEFAULT},
-    .get_default=format_profile
+static int format_choice(uint32_t index,IfsFsFormatChoiceV2 *out)
+{
+    static const char names[][80]={
+        "HFS+ journalled",
+        "HFS+",
+        "HFSX case-sensitive",
+        "HFSX case-sensitive, journalled",
+        "HFSX case-insensitive",
+        "HFSX case-insensitive, journalled"
+    };
+    if(!out||out->structure_bytes<sizeof(*out))return IFS_FS_INVALID;
+    if(index>=sizeof(names)/sizeof(names[0]))return IFS_FS_END;
+    *out=(IfsFsFormatChoiceV2){.structure_bytes=sizeof(*out),
+                               .profile={.structure_bytes=sizeof(out->profile)}};
+    IfsFsFormatProfileV2 *p=&out->profile;
+    int rc=format_profile(p);
+    if(rc)return rc;
+    static const uint32_t ids[]={IFS_HFSPLUS_JOURNALLED_V4,4u,5u,
+        IFS_HFSPLUS_JOURNALLED_V5,IFS_HFSPLUS_CASEFOLD_V5,
+        IFS_HFSPLUS_JOURNALLED_CASEFOLD_V5};
+    p->format_variant=ids[index];
+    p->probe_variant=index<2u?4u:5u;
+    out->alternate_probe_variant=p->probe_variant;
+    memcpy(out->name,names[index],sizeof(out->name));
+    return IFS_FS_OK;
+}
+static const IfsFsFormatChoicesOpsV2 format_profile_ops={
+    .base={
+        .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsFormatChoicesOpsV2),
+                 IFS_FS_GROUP_FORMAT_PROFILE,0,IFS_FS_FORMAT_PROFILE_DEFAULT},
+        .get_default=format_profile
+    },
+    .get_choice=format_choice
 };
 #endif
 static const IfsFsVolumeOpsV2 volume_ops={
@@ -1220,7 +1262,7 @@ static const IfsFsGroupHeaderV2 *query(
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
     if(id==IFS_FS_GROUP_STREAMS)return &streams_ops.header;
     if(id==IFS_FS_GROUP_HANDLES)return &handles_ops.header;
-    if(id==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.header;
+    if(id==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.base.header;
 #endif
     return NULL;
 }

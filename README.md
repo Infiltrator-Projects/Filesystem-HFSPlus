@@ -51,3 +51,12 @@ The target installation is `/System/Filesystems/HFSPLUS.so` and `/System/Resourc
 The original-format reference and historical migration notes describe different evidence from the current production provider. When descriptions disagree, the current exported descriptor, implementation, executable tests and exact-revision release evidence take precedence.
 
 The [engineering reference](docs/HFSPlus-TECHNICAL-REFERENCE.md) adds field-level original-format guidance. The PDF and editable reference contain one integrated manual.
+
+## Common V2 format choices
+
+The default remains journalled HFS+. The formatter also offers ordinary
+HFS+ and the four combinations of HFSX catalogue comparison and journalling.
+The HFSX choices write version 5 volumes. HFS+ uses version 4. The high bits
+of the formatter selector never become part of the disk signature. Direct
+selectors 4 and 5 still accept explicit options. When options accompany a
+preset, their comparison and journal flags must agree with it.

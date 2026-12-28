@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <infiltratr/filesystem_module_v2.h>
+#include <infiltratr/filesystem_format_choices_v2.h>
 #include "../include/ifs_hfsplus_format_options_v2.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +111,47 @@ int main(int argc,char **argv)
           profile.format_variant==IFS_HFSPLUS_JOURNALLED_V4&&profile.probe_variant==4u&&
           profile.minimum_bytes==32ull*1024u*1024u&&
           profile.maximum_bytes==16ull*1024u*1024u*1024u);
+    const IfsFsFormatChoicesOpsV2 *choices=ifs_fs_format_choices_v2(api);
+    IfsFsFormatChoiceV2 choice={0};
+    CHECK(choices&&choices->get_choice(0,NULL)==IFS_FS_INVALID);
+    CHECK(choices->get_choice(0,&choice)==IFS_FS_INVALID);
+    choice.structure_bytes=sizeof choice;
+    const uint32_t presets[]={0x10004,4,5,0x10005,0x20005,0x30005};
+    for(unsigned i=0;i<6;++i){
+        CHECK(choices->get_choice(i,&choice)==IFS_FS_OK);
+        CHECK(ifs_fs_format_choice_v2_valid(&choice)&&choice.profile.format_variant==presets[i]);
+        const uint32_t version=i<2?4:5;
+        CHECK(choice.profile.probe_variant==version&&choice.alternate_probe_variant==version);
+        if(variant!=version)continue;
+        CHECK(vol->format(&h,presets[i],"Choice",0)==IFS_FS_OK);
+        uint8_t vh[8];
+        CHECK(pread(m.fd,vh,sizeof vh,1024)==(ssize_t)sizeof vh);
+        CHECK(vh[0]=='H'&&vh[1]==(version==4?'+':'X')&&vh[2]==0&&vh[3]==version);
+        CHECK(!!(vh[6]&0x20u)==(i==0||i==3||i==5));
+        uint32_t seen=0;
+        CHECK(core->probe(&ro,&seen)==IFS_FS_OK&&seen==version);
+        void *session=NULL;
+        IfsFsVolumeInfoV2 vi={.structure_bytes=sizeof vi};
+        CHECK(core->mount(&h,&session,&vi)==IFS_FS_OK);
+        CHECK(core->create(session,"/Case",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+        CHECK(core->unmount(session)==IFS_FS_OK);
+        session=NULL;
+        CHECK(core->mount(&ro,&session,&vi)==IFS_FS_OK);
+        char leaf[32];IfsFsEntryV2 item={.structure_bytes=sizeof item,.name=leaf,.name_capacity=sizeof leaf};
+        CHECK(core->stat(session,"/Case",&item)==IFS_FS_OK);
+        CHECK(core->stat(session,"/case",&item)==((i==2||i==3)?IFS_FS_NOT_FOUND:IFS_FS_OK));
+        CHECK(core->unmount(session)==IFS_FS_OK);
+    }
+    CHECK(choices->get_choice(6,&choice)==IFS_FS_END);
+    CHECK(choices->get_choice(UINT32_MAX,&choice)==IFS_FS_END);
+    {
+        IfsHfsPlusFormatOptionsV2 opt={.structure_bytes=sizeof opt,.flags=IFS_HFSPLUS_FORMAT_JOURNALLED};
+        IfsFsHostRuntimeV2 conflict=h;
+        conflict.options_format_id="hfsplus";conflict.options_data=&opt;conflict.options_bytes=sizeof opt;
+        unsigned before=m.writes;
+        CHECK(vol->format(&conflict,IFS_HFSPLUS_CASEFOLD_V5,"Conflict",0)==IFS_FS_INVALID);
+        CHECK(vol->format(&h,0x40005,"Unknown",0)==IFS_FS_UNSUPPORTED&&m.writes==before);
+    }
     CHECK(vol->format(&h,variant,"Caf\xc3\xa9-\xf0\x9f\x8c\x8f",0u)==IFS_FS_OK);
     void *unicode_mount=NULL;
     IfsFsVolumeInfoV2 unicode_info={.structure_bytes=sizeof(unicode_info)};

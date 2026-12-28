@@ -9,6 +9,11 @@
  * profile. The native version on disk remains HFS+ 4. Existing direct
  * selectors 4 and 5 retain their caller-controlled journal options. */
 #define IFS_HFSPLUS_JOURNALLED_V4 UINT32_C(0x10004)
+/* Self-contained host selectors for HFSX. They produce version 5 media.
+ * Direct selector 5 remains available for caller-defined options. */
+#define IFS_HFSPLUS_JOURNALLED_V5 UINT32_C(0x10005)
+#define IFS_HFSPLUS_CASEFOLD_V5 UINT32_C(0x20005)
+#define IFS_HFSPLUS_JOURNALLED_CASEFOLD_V5 UINT32_C(0x30005)
 #define IFS_HFSPLUS_FORMAT_JOURNALLED UINT32_C(1)
 #define IFS_HFSPLUS_FORMAT_HFSX_CASEFOLD UINT32_C(2)
 typedef struct {
