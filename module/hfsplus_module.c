@@ -2,7 +2,7 @@
  * HFS+ and HFSX Common V2 driver with native journal replay.
  */
 #include <infiltratr/filesystem_module_v2.h>
-#include <infiltratr/filesystem_partition_provider_v2.h>
+#include "filesystem_partition_provider_v2.h"
 #include <infiltratr/filesystem_format_choices_v2.h>
 #include "hfsplus_catalog_v2.h"
 #include "../include/ifs_hfsplus_format_options_v2.h"
