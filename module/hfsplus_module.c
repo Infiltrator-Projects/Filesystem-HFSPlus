@@ -2,6 +2,7 @@
  * HFS+ and HFSX Common V2 driver with native journal replay.
  */
 #include <infiltratr/filesystem_module_v2.h>
+#include <infiltratr/filesystem_partition_provider_v2.h>
 #include <infiltratr/filesystem_format_choices_v2.h>
 #include "hfsplus_catalog_v2.h"
 #include "../include/ifs_hfsplus_format_options_v2.h"
@@ -1268,9 +1269,10 @@ static const IfsFsGroupHeaderV2 *query(
 }
 __attribute__((used,retain,section(".ifsmeta")))
 static const char identity[]="IFS-MODULE:hfsplus:common2";
-static const IfsFsModuleApiV2 descriptor={
+static const IfsPartitionModuleV2 descriptor = {
+    {
     .abi_version=IFS_FS_COMMON_ABI_V2,
-    .structure_bytes=sizeof(IfsFsModuleApiV2),
+    .structure_bytes=sizeof(IfsPartitionModuleV2),
     .format_id="hfsplus",
     #ifdef IFS_HFSPLUS_FIRMWARE_BUILD
     .runtime_profiles=IFS_FS_PROFILE_FREESTANDING|IFS_FS_PROFILE_FIRMWARE,
@@ -1286,8 +1288,10 @@ static const IfsFsModuleApiV2 descriptor={
 #endif
                 ,
     .query_group=query
+},
+    IFS_PARTITION_PROVIDER_V2
 };
 __attribute__((visibility("default")))
 const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void) {
-    return &descriptor;
+    return &descriptor.base;
 }
