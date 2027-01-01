@@ -51,7 +51,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/portable"
           dpkg-deb -x dist/*.deb "$RUNNER_TEMP/portable"
           test "$(find "$RUNNER_TEMP/portable" -type f | wc -l)" = 2
-          bash tests/check_v2_exports.sh "$RUNNER_TEMP/portable/System/Filesystems/HFSPLUS.so"
+          bash tests/check_v2_exports.sh "$RUNNER_TEMP/portable/System/Libraries/Filesystems/HFS+.so"
       - name: Qualify native source-first RUN with same V2 boundary
         run: |
           set -euo pipefail
@@ -63,14 +63,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/native-root"
           dpkg-deb -x "$deb" "$RUNNER_TEMP/native-root"
           test "$(find "$RUNNER_TEMP/native-root" -type f | wc -l)" = 2
-          bash tests/check_v2_exports.sh "$RUNNER_TEMP/native-root/System/Filesystems/HFSPLUS.so"
+          bash tests/check_v2_exports.sh "$RUNNER_TEMP/native-root/System/Libraries/Filesystems/HFS+.so"
           test "$(find "$RUNNER_TEMP/native-root" -name '*.ko' | wc -l)" = 0
       - name: Validate portable and native embedded Common V2 freestanding reader
         run: |
           set -euo pipefail
           for module in \
-            "$RUNNER_TEMP/portable/System/Filesystems/HFSPLUS.so" \
-            "$RUNNER_TEMP/native-root/System/Filesystems/HFSPLUS.so"; do
+            "$RUNNER_TEMP/portable/System/Libraries/Filesystems/HFS+.so" \
+            "$RUNNER_TEMP/native-root/System/Libraries/Filesystems/HFS+.so"; do
             bash tests/check-freestanding-v2.sh "$module"
           done
       - name: Independently validate newly formatted HFS+ and HFSX on both packaged modules
@@ -81,7 +81,7 @@ jobs:
           checker=$(command -v fsck.hfsplus)
           for profile in portable native-root; do
             sh tests/format_oracle.sh "$RUNNER_TEMP/format-check/hfsplus-native-format-test" \
-              "$RUNNER_TEMP/$profile/System/Filesystems/HFSPLUS.so" "$checker"
+              "$RUNNER_TEMP/$profile/System/Libraries/Filesystems/HFS+.so" "$checker"
           done
       - name: Determine whether this version needs a new release
         id: version

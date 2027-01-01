@@ -52,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           DESTDIR="$RUNNER_TEMP/install" cmake --install build
-          module="$RUNNER_TEMP/install/System/Filesystems/HFSPLUS.so"
+          module="$RUNNER_TEMP/install/System/Libraries/Filesystems/HFS+.so"
           cmp build/HFSPLUS.so "$module"
           bash tests/check-freestanding-v2.sh "$module"
           cp -- "$module" "$RUNNER_TEMP/reader.so"
