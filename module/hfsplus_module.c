@@ -749,19 +749,35 @@ static const IfsFsStreamsOpsV2 streams_ops={
     .list=stream_list,.read=stream_read,.write=stream_write,.remove=stream_remove
 };
 #endif
-static const IfsFsCoreOpsV2 core={
-    .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsCoreOpsV2),
-             IFS_FS_GROUP_CORE,0u,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|
-             IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ
+#include "filesystem_identity_v2.h"
+
+/* An HFS wrapper exclusively identifies its embedded HFS+ or HFSX volume. */
+static int identify_format_v2(const IfsFsHostRuntimeV2 *h)
+{
+    uint8_t b[126];
+    int rc = ifs_id_read(h, 1024u, b, sizeof b);
+    if (rc) return rc;
+    const uint16_t sig = ifs_id_be16(b), inner = ifs_id_be16(b+124);
+    const int embedded = inner == 0x482bu || inner == 0x4858u;
+    return sig == 0x482bu || sig == 0x4858u || (sig == 0x4244u && embedded) ? IFS_FS_OK : IFS_FS_NOT_FOUND;
+}
+
+static const IfsFsIdentityCoreV2 core={
+    {
+        .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsIdentityCoreV2),
+                 IFS_FS_GROUP_CORE,0u,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|
+                 IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-             |IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE|IFS_FS_CORE_TRUNCATE|IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME
+                 |IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE|IFS_FS_CORE_TRUNCATE|IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME
+#endif
+        },
+        .probe=probe,.mount=mount_volume,.unmount=unmount_volume,
+        .stat=stat_path,.directory_entry=list_path,.read=read_path
+#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
+        ,.create=create_file,.write=append_file,.truncate=truncate_file,.remove=remove_file,.rename=rename_file
 #endif
     },
-    .probe=probe,.mount=mount_volume,.unmount=unmount_volume,
-    .stat=stat_path,.directory_entry=list_path,.read=read_path
-#ifndef IFS_HFSPLUS_FIRMWARE_BUILD
-    ,.create=create_file,.write=append_file,.truncate=truncate_file,.remove=remove_file,.rename=rename_file
-#endif
+    IFS_FS_IDENTITY_TAG_V2, identify_format_v2
 };
 #ifndef IFS_HFSPLUS_FIRMWARE_BUILD
 /* Native HFS+/HFSX formatting through the Common V2 host lease. */
@@ -1255,7 +1271,7 @@ static const IfsFsGroupHeaderV2 *query(
     uint32_t id,uint32_t minimum,uint32_t maximum)
 {
     if(minimum>IFS_FS_GROUP_ABI_V2 || maximum<IFS_FS_GROUP_ABI_V2)return NULL;
-    if(id==IFS_FS_GROUP_CORE)return &core.header;
+    if(id==IFS_FS_GROUP_CORE)return &core.base.header;
     if(id==IFS_FS_GROUP_VOLUME)return &volume_ops.header;
     if(id==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
     if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
